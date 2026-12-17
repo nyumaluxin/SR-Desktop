@@ -3,6 +3,8 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/BUILD.md
+!/COMPONENTS.md
 !/COPYING
 !/THIRD_PARTY_NOTICES.txt
 !/PortablePrototype/
