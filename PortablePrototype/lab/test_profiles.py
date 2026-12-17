@@ -488,7 +488,7 @@ with tempfile.TemporaryDirectory(prefix="Панель тест ", dir=BASE) as f
                     "/define:SR_PROFILES;SR_DESKTOP;SR_PUSH", "/r:System.Management.dll",
                     "/r:System.Net.Http.dll","/r:System.Runtime.Serialization.dll","/r:System.IO.Compression.dll","/resource:"+str(src)+",files","/out:"+str(exe),
                     "/resource:"+str(LAB/"SmartReserve.png")+",logo",
-                    src, *[LAB/(n+".cs") for n in ("Desktop","Feedback","DesktopLog","Profiles","ProfileBook","ProfilePanel","WinApk110","Push110")]],
+                    src, *[LAB/(n+".cs") for n in ("Desktop","Feedback","DesktopLog","DesktopUpdate","UpdatePackage","UpdateDownload","Profiles","ProfileBook","ProfilePanel","WinApk110","Push110")]],
                    cwd=tmp,check=True,timeout=60)
     subprocess.run([exe, tmp/"preview.png"],cwd=tmp,check=True,timeout=30)
     if os.environ.get("SR_CHECK_TEST_FOLDER"):

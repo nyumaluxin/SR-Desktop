@@ -37,3 +37,10 @@
 !/PortablePrototype/lab/test_winapk_host_trial.py
 !/PortablePrototype/lab/winapk-110.patch
 !/PortablePrototype/lab/desktop_env.py
+!/PortablePrototype/lab/update-public.xml
+!/PortablePrototype/lab/sign_update.ps1
+!/PortablePrototype/lab/UpdatePackage.cs
+!/PortablePrototype/lab/UpdateDownload.cs
+!/PortablePrototype/lab/DesktopUpdate.cs
+!/PortablePrototype/lab/test_updates.py
+!/UPDATES.md

@@ -83,6 +83,7 @@ internal sealed class Profiles : ApplicationContext {
                         code=1; await Finish(); return;
                     }
                 }
+                DesktopUpdate.Check(false);
                 foreach(var item in book.Items.Where(x=>x.Id!=book.Current)) await Background(item);
             }
             var live=sessions[book.Current];
