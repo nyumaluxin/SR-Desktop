@@ -1,0 +1,615 @@
+--- a/windows/host/native_clipboard.cpp
++++ b/windows/host/native_clipboard.cpp
+@@ -1,203 +1,14 @@
+-// native_clipboard.cpp -- ClipboardManager's host pasteboard
+-// (android.content.ClipboardManager$MacApkHostPasteboard) on the Windows
+-// clipboard. Upstream's clipboard_bridge.mm does the same on NSPasteboard:
+-// copy in an app reaches every other program, and the other way round.
+-//
+-//   text       CF_UNICODETEXT
+-//   html       "HTML Format" (CF_HTML, with its offset header)
+-//   url        "UniformResourceLocatorW"
+-//   sensitive  "ExcludeClipboardContentFromMonitorProcessing" and
+-//              "CanIncludeInClipboardHistory" = 0, Windows' way to keep a
+-//              password out of clipboard history and sync
+-//   source     "WinApk.ClipSource": the writing app's package and label, UTF-8
+-//
+-// Opening the clipboard to write needs a window; a hidden message-only one is
+-// created on first use.
+-
++// SR lab: ClipboardManager uses its Android-local fallback when no host pasteboard exists.
+ #include "host_natives.h"
+-
+-#include <cstdio>
+-#include <cstdlib>
+-#include <cstring>
+-#include <mutex>
+-#include <string>
+-
+ #include <windows.h>
+ 
+ namespace winapk::host {
+-
+ namespace {
+-
+-constexpr jint kText = 1, kHtml = 2, kUrl = 4, kConcealed = 8, kMacApk = 16;
+-
+-UINT fmt(const wchar_t* name) { return RegisterClipboardFormatW(name); }
+-UINT html_format() { static const UINT f = fmt(L"HTML Format"); return f; }
+-UINT url_format() { static const UINT f = fmt(L"UniformResourceLocatorW"); return f; }
+-UINT conceal_format() { static const UINT f = fmt(L"ExcludeClipboardContentFromMonitorProcessing"); return f; }
+-UINT history_format() { static const UINT f = fmt(L"CanIncludeInClipboardHistory"); return f; }
+-UINT source_format() { static const UINT f = fmt(L"WinApk.ClipSource"); return f; }
+-
+-HWND owner_window() {
+-    static HWND h = CreateWindowExW(0, L"STATIC", L"Win.apk clipboard", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+-                                    GetModuleHandleW(nullptr), nullptr);
+-    return h;
+-}
+-
+-// The clipboard can be held by another program for a moment.
+-class ClipboardLock {
+-public:
+-    explicit ClipboardLock(HWND owner) {
+-        for (int i = 0; i < 20 && !(open_ = OpenClipboard(owner) != 0); ++i) Sleep(5);
+-    }
+-    ~ClipboardLock() {
+-        if (open_) CloseClipboard();
+-    }
+-    bool open() const { return open_; }
+-
+-private:
+-    bool open_ = false;
+-};
+-
+-std::wstring wide(JNIEnv* env, jstring s) {
+-    if (!s) return {};
+-    const jchar* c = env->GetStringChars(s, nullptr);
+-    std::wstring w(reinterpret_cast<const wchar_t*>(c), static_cast<size_t>(env->GetStringLength(s)));
+-    env->ReleaseStringChars(s, c);
+-    return w;
+-}
+-std::string utf8(JNIEnv* env, jstring s) {
+-    if (!s) return {};
+-    const char* c = env->GetStringUTFChars(s, nullptr);
+-    std::string out = c ? c : "";
+-    if (c) env->ReleaseStringUTFChars(s, c);
+-    return out;
+-}
+-jstring jstr(JNIEnv* env, const std::wstring& w) {
+-    return env->NewString(reinterpret_cast<const jchar*>(w.data()), static_cast<jsize>(w.size()));
+-}
+-
+-bool put(UINT format, const void* data, size_t size) {
+-    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, size);
+-    if (!g) return false;
+-    std::memcpy(GlobalLock(g), data, size);
+-    GlobalUnlock(g);
+-    if (SetClipboardData(format, g)) return true;
+-    GlobalFree(g);
+-    return false;
+-}
+-std::string get_bytes(UINT format) {
+-    HANDLE h = GetClipboardData(format);
+-    if (!h) return {};
+-    const void* p = GlobalLock(h);
+-    std::string s(static_cast<const char*>(p), GlobalSize(h));
+-    GlobalUnlock(h);
+-    return s;
+-}
+-std::wstring get_wide(UINT format) {
+-    std::string b = get_bytes(format);
+-    std::wstring w(reinterpret_cast<const wchar_t*>(b.data()), b.size() / sizeof(wchar_t));
+-    const size_t nul = w.find(L'\0');
+-    if (nul != std::wstring::npos) w.resize(nul);
+-    return w;
+-}
+-
+-// CF_HTML: a header of byte offsets in front of the document.
+-std::string make_cf_html(const std::string& fragment) {
+-    const char* kHead = "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\nStartFragment:%010zu\r\nEndFragment:%010zu\r\n";
+-    const std::string pre = "<html><body><!--StartFragment-->", post = "<!--EndFragment--></body></html>";
+-    char probe[160];
+-    const size_t head = static_cast<size_t>(std::snprintf(probe, sizeof(probe), kHead, size_t{0}, size_t{0}, size_t{0}, size_t{0}));
+-    const size_t start_frag = head + pre.size(), end_frag = start_frag + fragment.size();
+-    const size_t end_html = end_frag + post.size();
+-    char header[160];
+-    std::snprintf(header, sizeof(header), kHead, head, end_html, start_frag, end_frag);
+-    return header + pre + fragment + post;
+-}
+-std::string cf_html_fragment(const std::string& doc) {
+-    auto offset = [&](const char* key) -> long {
+-        const size_t at = doc.find(key);
+-        return at == std::string::npos ? -1 : std::strtol(doc.c_str() + at + std::strlen(key), nullptr, 10);
+-    };
+-    const long a = offset("StartFragment:"), b = offset("EndFragment:");
+-    if (a < 0 || b < a || static_cast<size_t>(b) > doc.size()) return {};
+-    return doc.substr(static_cast<size_t>(a), static_cast<size_t>(b - a));
+-}
+-
+-jint current_types() {
+-    jint t = 0;
+-    if (IsClipboardFormatAvailable(CF_UNICODETEXT)) t |= kText;
+-    if (IsClipboardFormatAvailable(html_format())) t |= kHtml;
+-    if (IsClipboardFormatAvailable(url_format())) t |= kUrl;
+-    if (IsClipboardFormatAvailable(conceal_format())) t |= kConcealed;
+-    if (IsClipboardFormatAvailable(source_format())) t |= kMacApk;
+-    return t;
+-}
+-
+-jlong JNICALL Clip_changeCount(JNIEnv*, jclass) { return GetClipboardSequenceNumber(); }
+-jint JNICALL Clip_types(JNIEnv*, jclass) { return current_types(); }
+-
+-jlong JNICALL Clip_write(JNIEnv* env, jclass, jstring text, jstring html, jstring url, jstring pkg, jstring label,
+-                         jboolean sensitive) {
+-    ClipboardLock lock(owner_window());
+-    if (!lock.open() || !EmptyClipboard()) return -1;
+-    if (text) {
+-        const std::wstring w = wide(env, text);
+-        put(CF_UNICODETEXT, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+-    }
+-    if (html) {
+-        const std::string h = make_cf_html(utf8(env, html));
+-        put(html_format(), h.c_str(), h.size() + 1);
+-    }
+-    if (url) {
+-        const std::wstring w = wide(env, url);
+-        put(url_format(), w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+-    }
+-    if (sensitive) {
+-        const DWORD zero = 0;
+-        put(conceal_format(), &zero, sizeof(zero));
+-        put(history_format(), &zero, sizeof(zero));
+-    }
+-    const std::string source = utf8(env, pkg) + std::string(1, '\0') + utf8(env, label);
+-    put(source_format(), source.data(), source.size() + 1);
+-    return GetClipboardSequenceNumber();
+-}
+-
+-jlong JNICALL Clip_clear(JNIEnv*, jclass) {
+-    ClipboardLock lock(owner_window());
+-    if (!lock.open() || !EmptyClipboard()) return -1;
+-    return GetClipboardSequenceNumber();
+-}
+-
+-// {text, html, url, sourcePackage, label}; out = {changeCount, types}.
+-jobjectArray JNICALL Clip_read(JNIEnv* env, jclass, jlongArray out) {
+-    ClipboardLock lock(nullptr);
+-    if (!lock.open()) return nullptr;
+-    const jint types = current_types();
+-    std::wstring text, url;
+-    std::string html, pkg, label;
+-    if (types & kText) text = get_wide(CF_UNICODETEXT);
+-    if (types & kUrl) url = get_wide(url_format());
+-    if (types & kHtml) html = cf_html_fragment(get_bytes(html_format()));
+-    if (types & kMacApk) {
+-        const std::string s = get_bytes(source_format());
+-        pkg = s.c_str();
+-        if (pkg.size() + 1 < s.size()) label = s.c_str() + pkg.size() + 1;
+-    }
+-    jobjectArray r = env->NewObjectArray(5, env->FindClass("java/lang/String"), nullptr);
+-    if (!r) return nullptr;
+-    if (types & kText) env->SetObjectArrayElement(r, 0, jstr(env, text));
+-    if (types & kHtml) env->SetObjectArrayElement(r, 1, env->NewStringUTF(html.c_str()));
+-    if (types & kUrl) env->SetObjectArrayElement(r, 2, jstr(env, url));
+-    if (types & kMacApk) {
+-        env->SetObjectArrayElement(r, 3, env->NewStringUTF(pkg.c_str()));
+-        env->SetObjectArrayElement(r, 4, env->NewStringUTF(label.c_str()));
+-    }
+-    if (out && env->GetArrayLength(out) >= 2) {
+-        const jlong v[2] = {static_cast<jlong>(GetClipboardSequenceNumber()), types};
+-        env->SetLongArrayRegion(out, 0, 2, v);
+-    }
+-    return r;
+-}
++jlong JNICALL Clip_changeCount(JNIEnv*, jclass) { return -1; }
++jint JNICALL Clip_types(JNIEnv*, jclass) { return -1; }
++jlong JNICALL Clip_write(JNIEnv*, jclass, jstring, jstring, jstring, jstring, jstring, jboolean) { return -1; }
++jlong JNICALL Clip_clear(JNIEnv*, jclass) { return -1; }
++jobjectArray JNICALL Clip_read(JNIEnv*, jclass, jlongArray) { return nullptr; }
+ 
+ jboolean JNICALL Clip_hostFocused(JNIEnv*, jclass) {
+     DWORD pid = 0;
+--- a/windows/host/native_photos.cpp
++++ b/windows/host/native_photos.cpp
+@@ -1,259 +1,19 @@
+-// native_photos.cpp -- MediaStoreProvider's photo library on Windows: the
+-// user's Pictures and Videos folders, where upstream (photos_bridge.mm) reads
+-// the macOS Photos library. A desktop program needs no permission for them,
+-// so the status is "authorized" and nothing is ever prompted.
+-//
+-// An asset's id is its full path. Records are MediaStoreProvider's nine
+-// tab-separated fields: id, media type (1 image, 3 video), created and
+-// modified (ms), width, height, duration (ms, 0 unknown), name, MIME type.
+-// Thumbnails come from the shell (IShellItemImageFactory), which covers
+-// videos too, and are written as JPEG.
+-
++// SR lab: never enumerate or export the Windows photo library.
+ #include "host_natives.h"
+ 
+-#include <algorithm>
+-#include <chrono>
+-#include <cstdint>
+-#include <cstdio>
+-#include <mutex>
+-#include <string>
+-#include <vector>
+-
+-#include <windows.h>
+-#include <shlobj.h>
+-#include <shobjidl.h>
+-#include <wincodec.h>
+-
+ namespace winapk::host {
+-
+ namespace {
+-
+-constexpr jint kAuthorized = 3;
+-
+-template <typename T>
+-struct Com {
+-    T* p = nullptr;
+-    ~Com() {
+-        if (p) p->Release();
+-    }
+-    T** operator&() { return &p; }
+-    T* operator->() { return p; }
+-};
+-
+-struct ComScope {
+-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+-    ~ComScope() {
+-        if (SUCCEEDED(hr)) CoUninitialize();
+-    }
+-};
+-
+-std::string utf8(const std::wstring& w) {
+-    if (w.empty()) return {};
+-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+-    std::string s(static_cast<size_t>(n), '\0');
+-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
+-    return s;
++jint JNICALL Photos_status(JNIEnv*, jclass) { return 2; } // MediaStoreProvider.PH_DENIED
++jboolean JNICALL Photos_canPrompt(JNIEnv*, jclass) { return JNI_FALSE; }
++jboolean JNICALL Photos_requestAuth(JNIEnv*, jclass) { return JNI_FALSE; }
++jlong JNICALL Photos_generation(JNIEnv*, jclass) { return 0; }
++jobjectArray JNICALL Photos_list(JNIEnv* env, jclass, jboolean, jboolean) {
++    return env->NewObjectArray(0, env->FindClass("java/lang/String"), nullptr);
+ }
+-std::wstring wide(JNIEnv* env, jstring s) {
+-    if (!s) return {};
+-    const jchar* c = env->GetStringChars(s, nullptr);
+-    std::wstring w(reinterpret_cast<const wchar_t*>(c), static_cast<size_t>(env->GetStringLength(s)));
+-    env->ReleaseStringChars(s, c);
+-    return w;
++jstring JNICALL Photos_export(JNIEnv* env, jclass, jstring, jstring) {
++    return env->NewStringUTF("Windows photo access disabled in SR lab");
+ }
+-
+-std::wstring known_folder(REFKNOWNFOLDERID id) {
+-    PWSTR p = nullptr;
+-    std::wstring out;
+-    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) out = p;
+-    CoTaskMemFree(p);
+-    return out;
+-}
+-
+-struct Kind {
+-    const wchar_t* ext;
+-    bool image;
+-    const char* mime;
+-};
+-const Kind kKinds[] = {
+-    {L".jpg", true, "image/jpeg"},  {L".jpeg", true, "image/jpeg"}, {L".png", true, "image/png"},
+-    {L".gif", true, "image/gif"},   {L".webp", true, "image/webp"}, {L".bmp", true, "image/bmp"},
+-    {L".heic", true, "image/heic"}, {L".heif", true, "image/heif"}, {L".mp4", false, "video/mp4"},
+-    {L".m4v", false, "video/mp4"},  {L".mov", false, "video/quicktime"}, {L".mkv", false, "video/x-matroska"},
+-    {L".webm", false, "video/webm"}, {L".3gp", false, "video/3gpp"}, {L".avi", false, "video/x-msvideo"},
+-};
+-const Kind* kind_of(const std::wstring& name) {
+-    const size_t dot = name.find_last_of(L'.');
+-    if (dot == std::wstring::npos) return nullptr;
+-    const std::wstring ext = name.substr(dot);
+-    for (const Kind& k : kKinds) {
+-        if (_wcsicmp(ext.c_str(), k.ext) == 0) return &k;
+-    }
+-    return nullptr;
+-}
+-
+-int64_t unix_ms(const FILETIME& t) {
+-    ULARGE_INTEGER u;
+-    u.LowPart = t.dwLowDateTime;
+-    u.HighPart = t.dwHighDateTime;
+-    return static_cast<int64_t>(u.QuadPart / 10000ULL) - 11644473600000LL;
+-}
+-
+-struct Asset {
+-    std::wstring path, name;
+-    const Kind* kind;
+-    int64_t created, modified, size;
+-};
+-
+-void walk(const std::wstring& dir, int depth, std::vector<Asset>* out) {
+-    if (depth > 6 || out->size() > 50000) return;
+-    WIN32_FIND_DATAW f;
+-    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &f);
+-    if (h == INVALID_HANDLE_VALUE) return;
+-    do {
+-        const std::wstring name = f.cFileName;
+-        if (name == L"." || name == L".." || name[0] == L'.' ||
+-            (f.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) {
+-            continue;
+-        }
+-        const std::wstring path = dir + L"\\" + name;
+-        if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+-            if (!(f.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) walk(path, depth + 1, out);
+-        } else if (const Kind* k = kind_of(name)) {
+-            out->push_back({path, name, k, unix_ms(f.ftCreationTime), unix_ms(f.ftLastWriteTime),
+-                            (static_cast<int64_t>(f.nFileSizeHigh) << 32) | f.nFileSizeLow});
+-        }
+-    } while (FindNextFileW(h, &f));
+-    FindClose(h);
+-}
+-
+-// The library, re-read at most every few seconds (generation and list are
+-// both asked for in quick succession).
+-std::mutex g_lock;
+-std::vector<Asset> g_assets;
+-int64_t g_generation = 0;
+-std::chrono::steady_clock::time_point g_scanned;
+-
+-const std::vector<Asset>& scan() {
+-    const auto now = std::chrono::steady_clock::now();
+-    if (g_generation != 0 && now - g_scanned < std::chrono::seconds(3)) return g_assets;
+-    ComScope com;
+-    std::vector<Asset> assets;
+-    std::wstring pictures = known_folder(FOLDERID_Pictures), videos = known_folder(FOLDERID_Videos);
+-    // A folder the volume maps (user_folders.h) is already in MediaStore as
+-    // /sdcard/Pictures or /sdcard/Movies; listing it here as well would show
+-    // every picture twice, once more under DCIM/Camera.
+-    wchar_t mapped[32768];
+-    const DWORD n = GetEnvironmentVariableW(L"WINAPK_USER_FOLDER_TARGETS", mapped, 32768);
+-    const std::wstring targets = L"|" + std::wstring(mapped, n < 32768 ? n : 0);
+-    if (targets.find(L"|Pictures=") != std::wstring::npos) pictures.clear();
+-    if (targets.find(L"|Movies=") != std::wstring::npos) videos.clear();
+-    if (!pictures.empty()) walk(pictures, 0, &assets);
+-    if (!videos.empty() && videos != pictures) walk(videos, 0, &assets);
+-    // The generation changes whenever a file appears, goes or changes.
+-    uint64_t h = 1469598103934665603ULL;
+-    for (const Asset& a : assets) {
+-        for (wchar_t c : a.path) h = (h ^ static_cast<uint64_t>(c)) * 1099511628211ULL;
+-        h = (h ^ static_cast<uint64_t>(a.modified)) * 1099511628211ULL;
+-        h = (h ^ static_cast<uint64_t>(a.size)) * 1099511628211ULL;
+-    }
+-    g_assets = std::move(assets);
+-    g_generation = static_cast<int64_t>(h & 0x7fffffffffffffffULL) | 1;
+-    g_scanned = now;
+-    return g_assets;
+-}
+-
+-void image_size(IWICImagingFactory* factory, const std::wstring& path, UINT* w, UINT* h) {
+-    Com<IWICBitmapDecoder> decoder;
+-    Com<IWICBitmapFrameDecode> frame;
+-    if (SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+-                                                     &decoder)) &&
+-        SUCCEEDED(decoder->GetFrame(0, &frame))) {
+-        frame->GetSize(w, h);
+-    }
+-}
+-
+-jint JNICALL Photos_status(JNIEnv*, jclass) { return kAuthorized; }
+-jboolean JNICALL Photos_canPrompt(JNIEnv*, jclass) { return JNI_FALSE; }
+-jboolean JNICALL Photos_requestAuth(JNIEnv*, jclass) { return JNI_TRUE; }
+-jlong JNICALL Photos_generation(JNIEnv*, jclass) {
+-    std::lock_guard<std::mutex> hold(g_lock);
+-    scan();
+-    return g_generation;
+-}
+-
+-jobjectArray JNICALL Photos_list(JNIEnv* env, jclass, jboolean images, jboolean videos) {
+-    std::vector<Asset> assets;
+-    {
+-        std::lock_guard<std::mutex> hold(g_lock);
+-        assets = scan();
+-    }
+-    ComScope com;
+-    Com<IWICImagingFactory> factory;
+-    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+-    std::vector<std::string> rows;
+-    for (const Asset& a : assets) {
+-        if (a.kind->image ? !images : !videos) continue;
+-        UINT w = 0, h = 0;
+-        if (a.kind->image && factory.p) image_size(factory.p, a.path, &w, &h);
+-        char nums[128];
+-        std::snprintf(nums, sizeof(nums), "\t%d\t%lld\t%lld\t%u\t%u\t0\t", a.kind->image ? 1 : 3,
+-                      static_cast<long long>(a.created), static_cast<long long>(a.modified), w, h);
+-        rows.push_back(utf8(a.path) + nums + utf8(a.name) + "\t" + a.kind->mime);
+-    }
+-    jobjectArray out = env->NewObjectArray(static_cast<jsize>(rows.size()), env->FindClass("java/lang/String"), nullptr);
+-    for (size_t i = 0; out && i < rows.size(); ++i) {
+-        jstring s = env->NewStringUTF(rows[i].c_str());
+-        env->SetObjectArrayElement(out, static_cast<jsize>(i), s);
+-        env->DeleteLocalRef(s);
+-    }
+-    return out;
+-}
+-
+-jstring JNICALL Photos_export(JNIEnv* env, jclass, jstring id, jstring path) {
+-    if (CopyFileW(wide(env, id).c_str(), wide(env, path).c_str(), FALSE)) return nullptr;
+-    char err[64];
+-    std::snprintf(err, sizeof(err), "CopyFile failed: %lu", GetLastError());
+-    return env->NewStringUTF(err);
+-}
+-
+-// The shell's thumbnail of the asset, fitted into w x h, as a JPEG file.
+-jboolean JNICALL Photos_thumbnail(JNIEnv* env, jclass, jstring id, jint w, jint h, jstring path) {
+-    if (w <= 0 || h <= 0) return JNI_FALSE;
+-    ComScope com;
+-    Com<IShellItemImageFactory> item;
+-    HBITMAP bmp = nullptr;
+-    if (FAILED(SHCreateItemFromParsingName(wide(env, id).c_str(), nullptr, IID_PPV_ARGS(&item))) ||
+-        FAILED(item->GetImage(SIZE{w, h}, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK, &bmp))) {
+-        return JNI_FALSE;
+-    }
+-    bool ok = false;
+-    {
+-        Com<IWICImagingFactory> factory;
+-        Com<IWICBitmap> bitmap;
+-        Com<IWICStream> stream;
+-        Com<IWICBitmapEncoder> encoder;
+-        Com<IWICBitmapFrameEncode> frame;
+-        Com<IWICFormatConverter> rgb;
+-        UINT bw = 0, bh = 0;
+-        WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+-        ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+-             SUCCEEDED(factory->CreateBitmapFromHBITMAP(bmp, nullptr, WICBitmapIgnoreAlpha, &bitmap)) &&
+-             SUCCEEDED(bitmap->GetSize(&bw, &bh)) && SUCCEEDED(factory->CreateFormatConverter(&rgb)) &&
+-             SUCCEEDED(rgb->Initialize(bitmap.p, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, nullptr, 0.0,
+-                                       WICBitmapPaletteTypeCustom)) &&
+-             SUCCEEDED(factory->CreateStream(&stream)) &&
+-             SUCCEEDED(stream->InitializeFromFilename(wide(env, path).c_str(), GENERIC_WRITE)) &&
+-             SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) &&
+-             SUCCEEDED(encoder->Initialize(stream.p, WICBitmapEncoderNoCache)) &&
+-             SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
+-             SUCCEEDED(frame->SetSize(bw, bh)) && SUCCEEDED(frame->SetPixelFormat(&format)) &&
+-             IsEqualGUID(format, GUID_WICPixelFormat24bppBGR) && SUCCEEDED(frame->WriteSource(rgb.p, nullptr)) &&
+-             SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+-    }
+-    DeleteObject(bmp);
+-    return ok ? JNI_TRUE : JNI_FALSE;
+-}
++jboolean JNICALL Photos_thumbnail(JNIEnv*, jclass, jstring, jint, jint, jstring) { return JNI_FALSE; }
+ 
+ constexpr const char* kCls = "android.provider.MediaStoreProvider";
+ 
+--- a/windows/host/runtime_main.cpp
++++ b/windows/host/runtime_main.cpp
+@@ -2527,23 +2527,9 @@
+ // with --data (tests, the compat sweep, CI) must never touch real folders.
+ // The launcher's Settings switch (UserFolders, default on) decides; its off
+ // undoes the junctions so it visibly does what it says.
+-void map_shared_folders(const Options& o) {
+-    if (!o.default_data) return;
+-    using winapk::host::UserFolderMode;
+-    UserFolderMode mode = UserFolderMode::kMap;
+-    DWORD on = 1, size = sizeof on;
+-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Win.apk", L"UserFolders", RRF_RT_REG_DWORD, nullptr, &on,
+-                     &size) == ERROR_SUCCESS &&
+-        on == 0) {
+-        mode = UserFolderMode::kUnmap;
+-    }
+-    const fs::path android_root = o.data / "android";
+-    const auto mapped =
+-        winapk::host::map_user_folders(android_root / "sdcard", winapk::host::user_folders(),
+-                                       android_root / "data" / "system" / "storage" / "usermap-journal.tsv", mode);
+-    // Set even when empty: its presence tells the Java side the host owns the
+-    // mapping, so SharedStorage.mapUserFolders never runs here.
+-    SetEnvironmentVariableW(L"WINAPK_USER_FOLDER_TARGETS", winapk::host::user_folder_env(mapped).c_str());
++void map_shared_folders(const Options&) {
++    SetEnvironmentVariableW(L"MACAPK_USER_FOLDERS", L"0");
++    SetEnvironmentVariableW(L"WINAPK_USER_FOLDER_TARGETS", L"");
+ }
+ 
+ // stderr is unbuffered in the UCRT, and an unbuffered fprintf hands the
+@@ -2585,6 +2571,7 @@
+ }
+ 
+ int wmain(int argc, wchar_t** argv) {
++    if (env_var(L"SR_WINAPK_TRIAL") != L"1") return 2;
+     // An Android program an app started as a child process (src/bionic/process.cpp starts this
+     // executable again): before anything of the runtime's, its streams are the program's own.
+     if (argc > 1 && std::wstring(argv[1]) == L"--exec") return winapk::host::exec_program_main(argc - 2, argv + 2);
+@@ -2645,9 +2632,6 @@
+         jvm_options(b);
+         return winapk::host::cds_prepare();
+     }
+-    // A crash from here on also leaves logs\crash-<app>-<time>.dmp.
+-    winapk::host::set_crash_dump_location(b.options.data / "logs",
+-                                          b.options.apk.empty() ? L"runtime" : b.options.apk.stem().wstring());
+     if (!b.options.package_to.empty()) {
+         return run_java(b.options, b.options.lib / "winapk-tools.jar", L"com.winapk.tools.AppInstall",
+                         {L"--package", b.options.apk.wstring(), b.options.package_to.wstring()});
+--- a/windows/launcher/launcher_main.cpp
++++ b/windows/launcher/launcher_main.cpp
+@@ -1292,6 +1292,7 @@
+ void remove_app_shortcuts(const App& app);
+ 
+ void make_app_shortcuts(const App& app, bool desktop) {
++    return; // Private SR trial: no updates or shortcuts.
+     if (system_app(app.name)) {  // a system component has no shortcut (and loses one an older launcher made)
+         remove_app_shortcuts(app);
+         return;
+@@ -8030,6 +8031,7 @@
+ 
+ // `fetch` asks GitHub; else only the answer kept from the last check is read (at start, within the day).
+ void start_update_check(bool fetch, bool manual) {
++    return; // Private SR trial: no updates or shortcuts.
+     if (!g_update.begin_check(fetch)) return;  // one runs already
+     auto* c = new UpdateCheck;
+     c->fetch = fetch;
+@@ -8139,6 +8141,7 @@
+ }
+ 
+ void start_update() {
++    return; // Private SR trial: no updates or shortcuts.
+     if (g_update.downloading() || !update_available()) return;
+     const Release& r = g_update.latest();
+     if (r.url.empty()) {  // a release without the installer: its page has what it has
+@@ -14501,6 +14504,13 @@
+     int argc = 0;
+     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+ 
++    if (!argv || argc < 2 || (wcscmp(argv[1], L"install") && wcscmp(argv[1], L"runtime-permission") &&
++                     wcscmp(argv[1], L"special-access") && wcscmp(argv[1], L"app-details") &&
++                     wcscmp(argv[1], L"app-not-responding"))) {
++        LocalFree(argv);
++        OleUninitialize();
++        return 2;
++    }
+     // The browser extension's native messaging host (app_links.h): no window, no library process.
+     if (argc >= 2 && winapk::launcher::app_links::is_extension_origin(wide_to_utf8(argv[1]))) {
+         const int code = browser_host_main();
+--- a/windows/src/arm64/arm64_guest.cpp
++++ b/windows/src/arm64/arm64_guest.cpp
+@@ -388,28 +388,7 @@
+ }
+ 
+ void svc(Cpu& c, uint32_t) {
+-    // An app self-protection SDK that terminates the process from its own code (a raw exit_group /
+-    // exit SVC inside its library, bypassing libc) is defused here: the app is running normally and
+-    // only the protector's enforcement thread wants it dead, so that thread is parked and the process
+-    // lives. A normal exit goes through libc (a host call), not this path. See protector_compat.h.
+-    // Only once the app has a window and not on its main thread (protector_park_allowed); otherwise the
+-    // exit goes through, so no process is ever left without a window to close.
+-    if ((c.x[8] == 93 || c.x[8] == 94) && is_protector_self_terminate(c.pc)) {
+-        const uint32_t self = GetCurrentThreadId();
+-        if (protector_park_allowed(self)) {
+-            std::fprintf(stderr, "[win.apk] app self-protection called exit(%lld) from its own code; "
+-                                 "parking that thread, the app keeps running (protector_compat)\n",
+-                         static_cast<long long>(c.x[0]));
+-            std::fflush(stderr);
+-            for (;;) SleepEx(INFINITE, TRUE);  // never returns into the protector
+-        }
+-        std::fprintf(stderr, "[win.apk] app self-protection called exit(%lld) from its own code %s; "
+-                             "letting it exit (protector_compat)\n",
+-                     static_cast<long long>(c.x[0]),
+-                     self == protector_compat_detail::g_main_thread.load() ? "on the main thread"
+-                                                                           : "before the first frame");
+-        std::fflush(stderr);
+-    }
++    // SR: honor application exit requests.
+     uint64_t result;
+     if (linux_syscall(c.x[8], c.x, &result)) {  // arm64_abi.cpp
+         c.x[0] = result;
+--- a/runtime/java/android/system/OsConstants.java
++++ b/runtime/java/android/system/OsConstants.java
+@@ -103,6 +103,9 @@
+     public static final int _SC_PAGESIZE = 39;
+     public static final int _SC_NPROCESSORS_CONF = 96;
+     public static final int _SC_NPROCESSORS_ONLN = 97;
++    // Bionic sysconf selectors handled by windows/src/bionic/misc.cpp.
++    public static final int _SC_PHYS_PAGES = 0x62;
++    public static final int _SC_AVPHYS_PAGES = 0x63;
+     public static final int ENOSYS = 38;
+     public static final int EOPNOTSUPP = 95;
+     public static final int EBADF = 9;
