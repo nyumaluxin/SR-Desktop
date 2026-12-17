@@ -595,7 +595,12 @@ internal sealed class Desktop : Form {
                 }
 #endif
             } catch(Exception e) {DesktopLog.Fault("startup",e); MessageBox.Show("Ошибка запуска. Код "+e.HResult,"SR Desktop");return 4;}
-            finally { DesktopLog.Stop(result); }
+            finally {
+#if SR_PROFILES
+                DesktopUpdate.Finish(result==0);
+#endif
+                DesktopLog.Stop(result);
+            }
         }
     }
 }

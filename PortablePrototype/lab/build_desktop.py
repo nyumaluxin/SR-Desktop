@@ -58,6 +58,14 @@ def build(profiles=False, logs=False, feedback=False):
         listing.write_bytes("".join(lines).encode())
         extras = ["/define:SR_PROFILES", "/r:System.Management.dll", LAB/"ProfileBook.cs",
                   "/r:System.Net.Http.dll", "/r:System.Runtime.Serialization.dll", LAB/"Feedback.cs", LAB/"ProfilePanel.cs", LAB/"Profiles.cs"] if profiles else []
+        if profiles:
+            tool = Path(tmp)/"apply.exe"
+            key = "/resource:"+str(LAB/"update-public.xml")+",update-key"
+            subprocess.run([csc,"/nologo","/target:winexe","/platform:x64","/codepage:65001",
+                            "/define:UPDATE_HELPER",key,"/out:"+str(tool),LAB/"UpdatePackage.cs"],
+                           check=True,timeout=60)
+            extras.extend([key,"/resource:"+str(tool)+",update-helper",LAB/"UpdatePackage.cs",
+                           LAB/"UpdateDownload.cs",LAB/"DesktopUpdate.cs"])
         subprocess.run([csc,"/nologo","/target:winexe","/platform:x64","/codepage:65001",
                         "/define:SR_DESKTOP;SR_PUSH","/main:Desktop","/r:System.IO.Compression.dll",
                         "/resource:"+str(logo)+",logo","/resource:"+str(bundle)+",payload",

@@ -260,6 +260,9 @@ internal sealed class Push110 : ApplicationContext {
 #endif
         else menu.Items.Add("Открыть СмартРезерв",null,delegate { Restore(); });
 #if SR_DESKTOP
+#if SR_PROFILES
+        DesktopUpdate.AddMenu(menu);
+#endif
         menu.Items.Add("Сохранить журнал…    Ctrl+S",null,delegate { DesktopLog.Save(); });
 #endif
         menu.Items.Add("Счётчики уведомлений",null,delegate {

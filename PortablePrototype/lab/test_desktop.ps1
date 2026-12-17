@@ -4,6 +4,18 @@ $folder=if($Feedback){'SR-Desktop'}elseif($Logs){'DesktopProfilesLogs'}elseif($P
 $exe=(Resolve-Path (Join-Path $PSScriptRoot "../build/winapk-110-review/$folder/SmartReserve.exe")).Path
 $assembly=[Reflection.Assembly]::LoadFile($exe)
 if([Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductName -ne 'SR Desktop'){throw 'Unexpected product name'}
+if($Profiles -or $Feedback -or $Logs) {
+    $key=$assembly.GetManifestResourceStream('update-key')
+    $helper=$assembly.GetManifestResourceStream('update-helper')
+    if(!$key -or !$helper -or $helper.Length -lt 1024){throw 'Missing updater'}
+    $reader=[IO.StreamReader]::new($key)
+    try {
+        $xml=$reader.ReadToEnd()
+        if($xml -cne [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'update-public.xml')) -or $xml.Contains('<D>')){throw 'Unexpected signing key'}
+        if($assembly.GetName().Version.ToString() -ne [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).FileVersion){throw 'Version mismatch'}
+    } finally {$reader.Dispose();$helper.Dispose()}
+    'Update helper, public key and version passed'
+}
 $type=$assembly.GetType('Desktop')
 $check=$type.GetMethod('Check',[Reflection.BindingFlags]'Static,NonPublic')
 foreach($case in @(@($true,$true,3GB,$true,$true),@($false,$true,3GB,$false,$false),@($true,$false,3GB,$true,$false),@($true,$true,1GB,$true,$false),@($true,$true,1GB,$false,$true))){
