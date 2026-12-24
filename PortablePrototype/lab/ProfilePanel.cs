@@ -1,44 +1,32 @@
 using System;
+using System.IO;
+using System.IO.Compression;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 
-internal sealed partial class ProfilePanel : Form {
+internal sealed partial class ProfilePanel : UserControl {
     readonly ProfileBook book;
     readonly Func<Restaurant,string> status;
     readonly ProfileList list;
     readonly Button add;
-    readonly HeaderButton fold,settings,feedback;
-    readonly Label header;
+    readonly IconButton fold,settings,updateButton,feedback;
+    readonly Label header,cpu,ram;
+    readonly PcLoad load=new PcLoad();
+    readonly System.Diagnostics.Stopwatch sampleAge=new System.Diagnostics.Stopwatch();
     readonly Font small;
     readonly float scale;
     readonly ToolTip tips=new ToolTip();
     internal Action<string,Restaurant> Command;
     static readonly Color Ink=Color.FromArgb(39,38,36), Gold=Color.FromArgb(255,218,48),
         Light=Color.FromArgb(248,246,241), Muted=Color.FromArgb(195,190,181);
-    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h,out Edges r);
-    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h,ref Point p);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
-    delegate void LocationChange(IntPtr hook,uint evt,IntPtr window,int obj,int child,uint thread,uint time);
-    [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint first,uint last,IntPtr mod,LocationChange callback,uint pid,uint thread,uint flags);
-    [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hook);
-    IntPtr hook,anchor;
-    LocationChange moved;
-    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
-    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-    [StructLayout(LayoutKind.Sequential)] struct Edges { public int Left,Top,Right,Bottom; }
-    sealed class Host : IWin32Window {
-        public IntPtr Handle {get; private set;}
-        internal Host(IntPtr h) { Handle=h; }
-    }
-    protected override bool ShowWithoutActivation { get { return true; } }
     protected override void OnPaint(PaintEventArgs e) {
         base.OnPaint(e);
-        if(book.Folded) return;
         var g=e.Graphics;
         using(var pen=new Pen(Color.FromArgb(62,60,56))) {
             g.DrawLine(pen,0,0,0,Height);
+            if(book.Folded) return;
             g.DrawLine(pen,D(20),D(65),Width-D(20),D(65));
         }
         g.SmoothingMode=SmoothingMode.AntiAlias;
@@ -61,6 +49,40 @@ internal sealed partial class ProfilePanel : Form {
     }
     Font Face(int px,bool strong=false) {
         return new Font(strong?"Segoe UI Semibold":"Segoe UI",px*scale,GraphicsUnit.Pixel);
+    }
+    internal sealed class PcLoad {
+        [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle,out long kernel,out long user);
+        long lastIdle,lastKernel,lastUser;
+        bool ready;
+        internal int? Cpu(bool valid,long idle,long kernel,long user) {
+            // Windows includes idle time in the kernel counter.
+            long rest=idle-lastIdle,system=kernel-lastKernel,apps=user-lastUser;
+            bool compare=ready && valid;
+            ready=valid;
+            lastIdle=idle; lastKernel=kernel; lastUser=user;
+            double total=(double)system+apps;
+            if(!compare || system<0 || apps<0 || rest<0 || rest>system || total<=0) return null;
+            return (int)Math.Round(100*(total-rest)/total);
+        }
+        internal int? ReadCpu() {
+            long idle,kernel,user;
+            bool valid=GetSystemTimes(out idle,out kernel,out user);
+            return Cpu(valid,idle,kernel,user);
+        }
+        internal static string Memory(ulong used,ulong total) {
+            if(total==0 || used>total) return "ОЗУ —";
+            const double gb=1073741824.0;
+            return String.Format(System.Globalization.CultureInfo.GetCultureInfo("ru-RU"),
+                "ОЗУ {0:0.#} из {1:0.#} ГБ",used/gb,total/gb);
+        }
+    }
+    void RefreshLoad() {
+        if(book.Folded || (sampleAge.IsRunning && sampleAge.ElapsedMilliseconds<1000)) return;
+        sampleAge.Restart();
+        int? value=load.ReadCpu();
+        cpu.Text=value.HasValue?"ЦП "+value.Value+" %":"ЦП —";
+        ulong total,used;
+        ram.Text=DesktopLog.PhysicalMemory(out total,out used)?PcLoad.Memory(used,total):"ОЗУ —";
     }
     sealed class PanelButton : Button {
         protected override bool ShowFocusCues { get { return false; } }
@@ -91,27 +113,35 @@ internal sealed partial class ProfilePanel : Form {
             g.DrawLine(pen,side*5,4,side*8,7);
         }
     }
-    // Paint header buttons without the default rectangular focus border.
-    sealed class HeaderButton : Button {
+    enum Symbol { Fold, Settings, Update, Feedback }
+    sealed class IconButton : Button {
         readonly float zoom;
-        readonly bool gear,bug;
+        readonly Symbol symbol;
         internal bool Folded;
-        internal HeaderButton(float scale,bool settings,bool insect=false) {
-            zoom=scale; gear=settings; bug=insect; FlatStyle=FlatStyle.Flat; Cursor=Cursors.Hand;
-            DoubleBuffered=true; BackColor=Color.FromArgb(55,53,49);
+        internal IconButton(float scale,Symbol icon) {
+            zoom=scale; symbol=icon; FlatStyle=FlatStyle.Flat; Cursor=Cursors.Hand;
+            DoubleBuffered=true; BackColor=icon==Symbol.Feedback?Ink:Color.FromArgb(55,53,49);
         }
         protected override void OnPaint(PaintEventArgs e) {
             var g=e.Graphics;
-            bool hot=ClientRectangle.Contains(PointToClient(Cursor.Position));
-            g.Clear(hot || (Focused && ShowFocusCues)?Color.FromArgb(82,76,60):BackColor);
+            bool hot=ClientRectangle.Contains(PointToClient(Cursor.Position)) || (Focused && ShowFocusCues);
+            g.Clear(hot?Color.FromArgb(82,76,60):BackColor);
             g.SmoothingMode=SmoothingMode.AntiAlias;
             g.TranslateTransform(Width/2f,Height/2f);
             g.ScaleTransform(zoom,zoom);
-            using(var pen=new Pen(gear && !hot?Light:Gold,gear?1.65f:2f) {
+            Color color=hot || symbol==Symbol.Fold || symbol==Symbol.Update?Gold:symbol==Symbol.Feedback?Color.FromArgb(128,Light):Light;
+            using(var pen=new Pen(color,symbol==Symbol.Fold?2f:1.65f) {
                 LineJoin=LineJoin.Round,StartCap=LineCap.Round,EndCap=LineCap.Round}) {
-                if(bug) {
+                if(symbol==Symbol.Feedback) {
+                    g.ScaleTransform(.88f,.88f);
                     DrawBug(g,pen);
-                } else if(gear) {
+                } else if(symbol==Symbol.Update) {
+                    for(int i=0;i<2;i++) {
+                        g.DrawArc(pen,-8,-8,16,16,200,135);
+                        g.DrawLines(pen,new[]{new PointF(7.3f,-8),new PointF(7.3f,-3.4f),new PointF(2.7f,-3.4f)});
+                        g.RotateTransform(180);
+                    }
+                } else if(symbol==Symbol.Settings) {
                     var points=new PointF[32];
                     for(int i=0;i<points.Length;i++) {
                         double a=(i-1.5)*Math.PI/16;
@@ -131,17 +161,24 @@ internal sealed partial class ProfilePanel : Form {
         book=data; status=state;
         using(var g=CreateGraphics()) scale=zoom>0?zoom:g.DpiX/96f;
         list=new ProfileList(this);
-        DoubleBuffered=true; AutoScaleMode=AutoScaleMode.None; StartPosition=FormStartPosition.Manual;
-        Text="Профили SR Desktop"; FormBorderStyle=FormBorderStyle.None; ShowInTaskbar=false;
+        DoubleBuffered=true; AutoScaleMode=AutoScaleMode.None;
         BackColor=Ink; ForeColor=Light;
         header=new Label {Text="Профили",Font=Face(21,true),TextAlign=ContentAlignment.MiddleLeft};
         small=Face(13);
-        feedback=new HeaderButton(scale,true,true);
+        var quiet=Color.FromArgb(144,142,139);
+        cpu=new Label {Font=small,ForeColor=quiet,TextAlign=ContentAlignment.MiddleLeft,AccessibleName="Загрузка процессора ПК"};
+        ram=new Label {Font=small,ForeColor=quiet,TextAlign=ContentAlignment.MiddleLeft,AccessibleName="Занято оперативной памяти на ПК"};
+        updateButton=new IconButton(scale,Symbol.Update);
+        updateButton.AccessibleName="Обновить СмартРезерв";
+#if SR_PILOT && !SR_API
+        updateButton.AccessibleName="Проверить обновления СмартРезерва";
+#endif
+        updateButton.Click+=delegate { Command("update",null); };
+        feedback=new IconButton(scale,Symbol.Feedback);
         feedback.AccessibleName="Обратная связь";
         feedback.Click+=delegate { Command("feedback",null); };
-        tips.SetToolTip(feedback,feedback.AccessibleName);
-        settings=new HeaderButton(scale,true);
-        settings.AccessibleName="Настройки уведомлений";
+        settings=new IconButton(scale,Symbol.Settings);
+        settings.AccessibleName="Настройки";
         settings.Click+=delegate { Command("settings",null); };
         add=Make("Добавить профиль",Gold,Ink,15);
         add.Padding=new Padding(D(22),0,0,0);
@@ -154,19 +191,32 @@ internal sealed partial class ProfilePanel : Form {
                 e.Graphics.DrawLine(pen,x,y-D(5),x,y+D(5));
             }
         };
-        fold=new HeaderButton(scale,false);
+        fold=new IconButton(scale,Symbol.Fold);
         add.Click+=delegate { Command("add",null); };
         fold.Click+=delegate { Command("fold",null); };
-        Controls.AddRange(new Control[]{header,list,add,feedback,settings,fold});
-        KeyPreview=true;
-        KeyDown+=delegate(object s,KeyEventArgs e) {
-            if(e.KeyCode==Keys.Escape && !book.Folded) { e.Handled=true; Command("fold",null); }
-        };
+        Controls.AddRange(new Control[]{header,list,add,updateButton,settings,fold,feedback,cpu,ram});
+        SizeChanged+=delegate { Arrange(); };
         Rebuild();
+    }
+    protected override bool ProcessCmdKey(ref Message msg,Keys keyData) {
+        if(keyData==Keys.Escape && !book.Folded) { Command("fold",null); return true; }
+        return base.ProcessCmdKey(ref msg,keyData);
+    }
+    bool available;
+    internal void SetUpdateAvailable(bool value) {
+        available=value;
+#if SR_PILOT && !SR_API
+        available=true;
+#endif
+        updateButton.Visible=available && !book.Folded;
     }
     internal void Rebuild() {
         tips.RemoveAll();
+        tips.SetToolTip(updateButton,updateButton.AccessibleName);
+        tips.SetToolTip(feedback,feedback.AccessibleName);
         tips.SetToolTip(settings,settings.AccessibleName);
+        tips.SetToolTip(cpu,cpu.AccessibleName);
+        tips.SetToolTip(ram,"Занятая и общая оперативная память ПК");
         while(list.Controls.Count>0) list.Controls[0].Dispose();
         foreach(var item in book.Items) {
             var row=new Entry(this,item);
@@ -175,139 +225,477 @@ internal sealed partial class ProfilePanel : Form {
         fold.Folded=book.Folded; fold.Invalidate(); Invalidate();
         fold.AccessibleName=book.Folded?"Показать профили":"Скрыть профили";
         tips.SetToolTip(fold,fold.AccessibleName);
-        if(anchor!=IntPtr.Zero) Follow(anchor);
+        Width=D(book.Folded?40:312);
         Arrange();
+        RefreshLoad();
     }
     void Arrange() {
-        header.Visible=list.Visible=add.Visible=feedback.Visible=settings.Visible=!book.Folded;
+        header.Visible=list.Visible=add.Visible=feedback.Visible=settings.Visible=cpu.Visible=ram.Visible=!book.Folded;
+        updateButton.Visible=available && !book.Folded;
+        int rowsHeight=D(78*(list.Controls.Count-1))+D(70);
+        bool compact=Height<D(272) || (Height>=rowsHeight+D(163) && Height<rowsHeight+D(201));
         if(book.Folded) {
-            fold.Bounds=ClientRectangle;
-            var oldButton=fold.Region; fold.Region=null;
-            if(oldButton!=null) oldButton.Dispose();
+            fold.SetBounds(D(4),D(15),D(32),D(36)); Round(fold,10);
         } else {
             fold.SetBounds(Width-D(54),D(15),D(36),D(36));
             Round(fold,11);
             settings.SetBounds(Width-D(98),D(15),D(36),D(36)); Round(settings,11);
-            feedback.SetBounds(Width-D(142),D(15),D(36),D(36)); Round(feedback,11);
+            updateButton.SetBounds(Width-D(142),D(15),D(36),D(36)); Round(updateButton,11);
+            feedback.SetBounds(Width-D(54),Height-D(compact?38:52),D(36),D(36)); Round(feedback,11);
         }
-        using(var path=new GraphicsPath()) {
-            int d=Math.Min(Math.Min(Height,Width),D(book.Folded?24:46));
-            if(d<=0) return;
-            path.AddLine(0,0,Width-d/2,0);
-            path.AddArc(Width-d,0,d,d,270,90);
-            path.AddArc(Width-d,Height-d,d,d,0,90);
-            path.AddLine(Width-d/2,Height,0,Height);
-            path.CloseFigure();
-            var old=Region; Region=new Region(path); if(old!=null) old.Dispose();
-        }
-        if(book.Folded) return;
-        if(Width<=D(60)) return; // The next Follow restores the expanded bounds.
+        if(book.Folded || Width<=D(60)) return;
         int x=D(18), w=Width-x-D(18);
         header.SetBounds(x,D(15),TextRenderer.MeasureText(header.Text,header.Font).Width,D(36));
-        int bottom=Math.Min(Height-D(62),D(93+list.Controls.Count*78));
-        list.SetBounds(x,D(82),w,Math.Max(D(64),bottom-D(93)));
+        cpu.SetBounds(x,feedback.Top,D(74),feedback.Height);
+        ram.SetBounds(x+D(76),feedback.Top,feedback.Left-x-D(80),feedback.Height);
+        int top=D(compact?69:82), gap=D(compact?5:11);
+        int bottom=Math.Min(feedback.Top-D(compact?51:56),top+gap+D(list.Controls.Count*78));
+        list.SetBounds(x,top,w,Math.Max(0,bottom-gap-top));
         list.ArrangeRows();
+        // Scroll only the rows. The action and the two counters have separate space.
         add.SetBounds(x,bottom,w,D(46));
         Round(add,13);
         Invalidate();
     }
-    internal void Place(Rectangle app,Rectangle screen) {
-        int width=D(book.Folded?32:312);
-        int height=book.Folded?D(52):Math.Max(D(236),app.Height);
-        int x=Math.Max(screen.Left,Math.Min(app.Right,screen.Right-width));
-        // The host can extend past the taskbar. Let Windows clip both windows together.
-        int y=app.Top+(book.Folded?D(8):0);
-        if(book.Folded && app.Right+width>screen.Right) {
-            // No room at the right edge. Stay above the Android surface, clear of
-            // the Windows caption buttons, including when the host is maximized.
-            height=Math.Min(D(26),Math.Max(D(20),app.Top-screen.Top));
-            x=Math.Max(screen.Left,Math.Min(screen.Right,app.Right)-D(192));
-            y=Math.Max(screen.Top,app.Top-height);
-        }
-        var box=new Rectangle(x,y,width,height);
-        if(Bounds!=box) { bool resize=Size!=box.Size; Bounds=box; if(resize) Arrange(); }
-    }
-    internal void Follow(IntPtr h) {
-        Edges r; Point origin=Point.Empty;
-        if(h==IntPtr.Zero || !IsWindowVisible(h) || IsIconic(h) || !GetClientRect(h,out r) ||
-           !ClientToScreen(h,ref origin) || r.Right<=0 || r.Bottom<=0) {
-            if(Visible) Hide(); return;
-        }
-        if(h!=anchor) {
-            if(hook!=IntPtr.Zero) UnhookWinEvent(hook);
-            anchor=h;
-            uint pid;
-            uint thread=GetWindowThreadProcessId(h,out pid);
-            moved=delegate(IntPtr token,uint evt,IntPtr window,int obj,int child,uint tid,uint time) {
-                if(window==anchor && obj==0 && Visible && !IsDisposed) Follow(window);
-            };
-            hook=thread==0?IntPtr.Zero:SetWinEventHook(0x800B,0x800B,IntPtr.Zero,moved,pid,thread,0);
-        }
-        Place(new Rectangle(origin.X,origin.Y,r.Right,r.Bottom),Screen.FromHandle(h).WorkingArea);
-        if(!Visible) Show(new Host(h));
+    internal void RefreshRows() {
+        RefreshLoad();
         foreach(Entry row in list.Controls) row.UpdateState();
     }
-    CheckBox Option(Form dlg,int y,int height,string title,string body,bool enabled,string warning=null) {
-        var toggle=new CheckBox {Text=title,Checked=enabled,Font=Face(16,true),Cursor=Cursors.Hand,
-            Padding=new Padding(D(4),0,0,0),AutoSize=false};
-        toggle.SetBounds(D(20),D(y),D(404),D(32));
-        var hint=new Label {Text=body,Font=Face(14),ForeColor=Muted};
-        int offset=35;
-        if(warning!=null) {
-            var notice=new Label {Text=warning,Font=Face(14,true),ForeColor=Gold};
-            notice.SetBounds(D(42),D(y+offset),D(376),D(24));
-            dlg.Controls.Add(notice);
-            offset+=24;
+    sealed class VolumeBar : TrackBar {
+        public VolumeBar() {
+            SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.AllPaintingInWmPaint,true);
         }
-        hint.SetBounds(D(42),D(y+offset),D(376),D(height-offset));
-        dlg.Controls.AddRange(new Control[]{toggle,hint});
-        return toggle;
+        protected override void OnValueChanged(EventArgs e) { base.OnValueChanged(e); Invalidate(); }
+        protected override void OnPaint(PaintEventArgs e) {
+            var g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            int r=Height/4,mid=Height/2;
+            int pos=r+(Width-2*r)*Value/100;
+            using(var track=new Pen(Color.FromArgb(100,96,87),Math.Max(3,r/2)))
+            using(var accent=new SolidBrush(Gold)) {
+                track.StartCap=track.EndCap=LineCap.Round;
+                g.DrawLine(track,r,mid,Width-r,mid);
+                track.Color=Gold;
+                g.DrawLine(track,r,mid,pos,mid);
+                g.FillEllipse(accent,pos-r,mid-r,2*r,2*r);
+            }
+            if(Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g,ClientRectangle,Light,BackColor);
+        }
+        protected override void WndProc(ref Message m) {
+            // Native trackbars page on click. Use the painted rail's exact endpoints.
+            if(m.Msg==0x201 || m.Msg==0x203) {
+                Focus(); Capture=true; Seek((short)m.LParam.ToInt64()); return;
+            }
+            if(m.Msg==0x200 && Capture) {Seek((short)m.LParam.ToInt64()); return;}
+            if(m.Msg==0x202 && Capture) {Capture=false; return;}
+            base.WndProc(ref m);
+        }
+        void Seek(int x) {
+            Value=Math.Max(0,Math.Min(100,(int)Math.Round((x-Height/4)*100.0/Math.Max(1,Width-Height/2))));
+        }
     }
-    internal bool AskSettings(out bool alerts,out bool monitor) {
-        using(var dlg=new Form {Text="Настройки уведомлений",BackColor=Ink,ForeColor=Light,
+    sealed class SettingSwitch : CheckBox {
+        protected override void OnPaint(PaintEventArgs e) {
+            var g=e.Graphics;
+            // The owner-drawn checkbox may reuse a buffer painted by another control.
+            g.Clear(BackColor);
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            int h=Height*2/3, r=h/2, x=Width-h*2-2, y=(Height-h)/2;
+            using(var rail=new Pen(Checked?Gold:Color.FromArgb(105,101,92),h))
+            using(var knob=new SolidBrush(Checked?Ink:Light)) {
+                rail.StartCap=rail.EndCap=LineCap.Round;
+                g.DrawLine(rail,x+r,y+r,x+r+h,y+r);
+                int pad=Math.Max(2,h/7);
+                g.FillEllipse(knob,x+pad+(Checked?h:0),y+pad,h-2*pad,h-2*pad);
+            }
+            TextRenderer.DrawText(g,Text,Font,new Rectangle(0,0,x,Height),Light,
+                TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPadding);
+            if(Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g,ClientRectangle,Light,BackColor);
+        }
+    }
+    CheckBox monitorSwitch;
+    internal void MonitorDisabled() {
+        if(monitorSwitch!=null) {
+            monitorSwitch.Checked=false;
+            monitorSwitch.Enabled=false;
+        }
+        RefreshRows();
+    }
+    internal void MemoryNotice(bool saved,bool stopped) {
+        using(var dlg=new Form {Text="SR Desktop",Icon=Desktop.Branding.App,
+            FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterParent,
+            MaximizeBox=false,MinimizeBox=false,ShowInTaskbar=false,BackColor=Ink,ForeColor=Light,
+            AutoScaleMode=AutoScaleMode.None,AutoScroll=true}) {
+            var title=new Label {Text="Мало оперативной памяти",Font=Face(22,true)};
+            title.SetBounds(D(24),D(20),D(416),D(34));
+            var message=new Label {Font=Face(16),Text="Чтобы снизить нагрузку на компьютер, SR Desktop автоматически отключил отслеживание неактивных профилей."};
+            message.SetBounds(D(24),D(66),D(416),D(72));
+            var hint=new Label {Font=Face(15),ForeColor=Muted,
+                Text="Открытый профиль продолжает работать. Уведомления из других профилей не поступают."};
+            hint.SetBounds(D(24),D(142),D(416),D(48));
+            string next=saved?"Когда память освободится, предложим вернуть отслеживание. Его можно включить и в настройках.":"Не удалось сохранить настройку. После перезапуска проверьте отслеживание.";
+            if(!stopped) next="Не все фоновые процессы завершились. Перезапустите SR Desktop.\n"+next;
+            var action=new Label {Font=Face(15),ForeColor=Muted,Text=next};
+            int height=stopped?56:112;
+            action.SetBounds(D(24),D(196),D(416),D(height));
+            var ok=Make("Понятно",Gold,Ink,15);
+            ok.SetBounds(D(304),D(204+height),D(136),D(44));
+            Round(ok,11);
+            ok.DialogResult=DialogResult.OK;
+            dlg.ClientSize=new Size(D(464),D(270+height));
+            dlg.Controls.AddRange(new Control[]{title,message,hint,action,ok});
+            dlg.AcceptButton=ok; dlg.CancelButton=ok;
+            dlg.ShowDialog(FindForm());
+        }
+    }
+    static string ShellVersion {
+        get {
+            var version=typeof(ProfilePanel).Assembly.GetName().Version;
+            return version.ToString(version.Revision==0?3:4);
+        }
+    }
+    Form InfoWindow(string title,int width,int height) {
+        var area=Screen.FromControl(this).WorkingArea;
+        var dialog=new Form {Text=title,Icon=Desktop.Branding.App,BackColor=Ink,ForeColor=Light,
+            StartPosition=FormStartPosition.CenterParent,FormBorderStyle=FormBorderStyle.FixedDialog,
+            ShowInTaskbar=false,MaximizeBox=false,MinimizeBox=false,AutoScaleMode=AutoScaleMode.None,
+            AutoScroll=true,ClientSize=new Size(D(width),D(height))};
+        dialog.MaximumSize=area.Size;
+        return dialog;
+    }
+    void About(Form owner,string appVersion) {
+        using(var dialog=InfoWindow("О программе",490,452))
+        using(var stream=typeof(ProfilePanel).Assembly.GetManifestResourceStream("logo"))
+        using(var logo=new Bitmap(stream)) {
+            Action<Control,int,int,int,int> place=(control,x,y,w,h)=>{
+                control.SetBounds(D(x),D(y),D(w),D(h));
+                dialog.Controls.Add(control);
+            };
+            place(new PictureBox {Image=logo,SizeMode=PictureBoxSizeMode.Zoom},24,23,56,56);
+            place(new Label {Text="SR Desktop",Font=Face(24,true)},94,18,350,34);
+            place(new Label {Text="СмартРезерв для Windows",Font=Face(15),ForeColor=Muted},95,54,350,26);
+            var card=new Panel {BackColor=Color.FromArgb(53,51,48)};
+            place(card,20,98,450,90);
+            Round(card,14);
+            Action<int,string,string> row=(y,title,value)=>{
+                card.Controls.Add(new Label {Text=title,Font=Face(15),TextAlign=ContentAlignment.MiddleLeft,
+                    Bounds=new Rectangle(D(15),D(y),D(210),D(34))});
+                card.Controls.Add(new Label {Text=value,Font=Face(15,true),ForeColor=Gold,
+                    TextAlign=ContentAlignment.MiddleRight,Bounds=new Rectangle(D(225),D(y),D(210),D(34))});
+            };
+            row(8,"Оболочка SR Desktop",ShellVersion);
+            row(48,"СмартРезерв",String.IsNullOrEmpty(appVersion)?"Версия неизвестна":appVersion);
+            place(new Label {Text="Win.apk 1.1.0 — israel2176\nMac.apk — Kaleb Simpson и участники проекта",
+                Font=Face(14),ForeColor=Muted},22,202,446,46);
+            place(new Label {Text="Изменённый движок распространяется по GNU AGPLv3 без гарантий. Вы можете изучать, изменять и передавать его на условиях лицензии.",
+                Font=Face(14),ForeColor=Muted},22,249,446,65);
+            var licenses=Make("Лицензии и авторы",Gold,Ink,15);
+            var sources=Make("Релизы на GitHub",Color.FromArgb(65,63,59),Light,15);
+            place(licenses,20,325,218,44); place(sources,250,325,220,44);
+            Round(licenses,11); Round(sources,11);
+            licenses.Click+=delegate { ShowLicenses(dialog); };
+            sources.Click+=delegate {
+                try {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                        "https://github.com/nyumaluxin/SR-Desktop/releases") {UseShellExecute=true});
+                } catch(System.ComponentModel.Win32Exception) {
+                    MessageBox.Show(dialog,"Не удалось открыть браузер. Адрес страницы сборок\nhttps://github.com/nyumaluxin/SR-Desktop/releases","Исходники");
+                }
+            };
+            place(new Label {Text="Исходники опубликованных версий — в ZIP-файлах релизов.",
+                Font=Face(13),ForeColor=Muted,TextAlign=ContentAlignment.MiddleCenter},16,374,458,24);
+            var close=Make("Закрыть",Ink,Light,15);
+            close.DialogResult=DialogResult.Cancel;
+            place(close,175,402,140,40);
+            dialog.CancelButton=close;
+            dialog.ShowDialog(owner);
+        }
+    }
+    void ShowLicenses(Form owner) {
+        try {
+            using(var stream=new Desktop.PayloadStream())
+            using(var zip=new ZipArchive(stream,ZipArchiveMode.Read))
+            using(var dialog=InfoWindow("Лицензии и авторы",660,526)) {
+                var list=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,FlatStyle=FlatStyle.Flat,
+                    Font=Face(15),AccessibleName="Документ",ForeColor=Gold,BackColor=Color.FromArgb(53,51,48),
+                    MaxDropDownItems=12,IntegralHeight=true,DrawMode=DrawMode.OwnerDrawFixed,ItemHeight=D(26)};
+                list.DrawItem+=(sender,e)=>{
+                    if(e.Index<0) return;
+                    bool selected=(e.State&DrawItemState.Selected)!=0;
+                    using(var brush=new SolidBrush(selected?Color.FromArgb(75,65,38):list.BackColor))
+                        e.Graphics.FillRectangle(brush,e.Bounds);
+                    TextRenderer.DrawText(e.Graphics,list.Items[e.Index].ToString(),list.Font,
+                        Rectangle.Inflate(e.Bounds,-D(4),0),selected?Gold:Light,
+                        TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
+                };
+                list.SetBounds(D(20),D(20),D(620),D(32));
+                var documents=new System.Collections.Generic.List<ZipArchiveEntry>();
+                Action<string,ZipArchiveEntry> add=(title,entry)=>{
+                    if(entry==null) throw new InvalidDataException();
+                    documents.Add(entry);
+                    list.Items.Add(title);
+                };
+                add("Win.apk и Mac.apk · GNU AGPLv3",zip.GetEntry("Win.apk/LICENSE.txt"));
+                add("Сторонние компоненты · авторы и лицензии",zip.GetEntry("Win.apk/THIRD_PARTY_NOTICES.txt"));
+                add("Java · Eclipse Temurin",zip.GetEntry("Win.apk/jre/NOTICE"));
+                foreach(var entry in zip.Entries) {
+                    string path=entry.FullName;
+                    if(path.StartsWith("Win.apk/bin/licenses/",StringComparison.Ordinal) ||
+                       path.StartsWith("Win.apk/clang/licenses/",StringComparison.Ordinal) ||
+                       path.StartsWith("Win.apk/jre/legal/",StringComparison.Ordinal))
+                        add(path.Substring(8).Replace("bin/licenses/","").Replace("clang/licenses/","LLVM · ")
+                            .Replace("jre/legal/","Java · "),entry);
+                }
+                var body=new RichTextBox {ReadOnly=true,DetectUrls=false,Font=Face(15),BackColor=Ink,
+                    ForeColor=Light,BorderStyle=BorderStyle.None,AccessibleName="Текст документа"};
+                body.SetBounds(D(20),D(64),D(620),D(384));
+                var close=Make("Закрыть",Gold,Ink,15);
+                close.SetBounds(D(504),D(465),D(136),D(42)); Round(close,11);
+                close.DialogResult=DialogResult.Cancel;
+                dialog.CancelButton=close;
+                dialog.Controls.AddRange(new Control[]{list,body,close});
+                var folder=Make("Открыть папку Chromium",Ink,Gold,15);
+                folder.SetBounds(D(20),D(465),D(250),D(42));
+                var search=new TextBox {Font=Face(15),ForeColor=Light,BackColor=list.BackColor,
+                    AccessibleName="Поиск по тексту",MaxLength=128,BorderStyle=BorderStyle.FixedSingle};
+                search.SetBounds(D(20),D(474),D(280),D(28));
+                var find=Make("Найти далее",Ink,Gold,15);
+                find.SetBounds(D(310),D(465),D(144),D(42));
+                find.Click+=delegate {
+                    if(search.Text.Length==0) {search.Focus();return;}
+                    int start=body.SelectionStart+body.SelectionLength;
+                    if(body.Find(search.Text,start,RichTextBoxFinds.None)<0 &&
+                       body.Find(search.Text,0,RichTextBoxFinds.None)<0) {
+                        MessageBox.Show(dialog,"Совпадений нет.","Поиск");
+                        search.Focus();
+                    } else {body.Focus();body.ScrollToCaret();}
+                };
+                search.KeyDown+=(sender,e)=>{
+                    if(e.KeyCode==Keys.Enter) { e.SuppressKeyPress=true; find.PerformClick(); }
+                };
+                dialog.Controls.AddRange(new Control[]{folder,search,find});
+                list.SelectedIndexChanged+=delegate {
+                    var entry=documents[list.SelectedIndex];
+                    bool chromium=entry.Name=="LICENSES.chromium.html";
+                    folder.Visible=chromium;
+                    search.Visible=find.Visible=!chromium;
+                    try {
+                        if(chromium) {
+                            body.Text="Лицензии Chromium, ANGLE и SwiftShader\n\nНажмите «Открыть папку Chromium» и откройте файл LICENSES.chromium.html в браузере. Интернет не нужен.";
+                            return;
+                        }
+                        if(entry.Length>1024*1024) throw new InvalidDataException();
+                        using(var reader=new StreamReader(entry.Open())) body.Text=reader.ReadToEnd();
+                        body.Select(0,0);
+                        body.ScrollToCaret();
+                    } catch(IOException) { body.Text="Не удалось прочитать документ. Проверьте файл SR Desktop."; }
+                      catch(InvalidDataException) { body.Text="Документ повреждён. Проверьте файл SR Desktop."; }
+                };
+                folder.Click+=delegate {
+                    try {
+                        string path=Trial110.Safe(Path.Combine(Trial110.Root,@"Win.apk\bin\licenses"));
+                        System.Diagnostics.Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                            "explorer.exe"),"/select,\""+Trial110.Safe(Path.Combine(path,"LICENSES.chromium.html"))+"\"");
+                    } catch(Exception ex) {
+                        if(!(ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException ||
+                             ex is System.ComponentModel.Win32Exception)) throw;
+                        MessageBox.Show(dialog,"Не удалось открыть папку лицензий.","Лицензии и авторы");
+                    }
+                };
+                list.SelectedIndex=0;
+                dialog.ShowDialog(owner);
+            }
+        } catch(Exception ex) {
+            if(!(ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException)) throw;
+            MessageBox.Show(owner,"Не удалось открыть лицензии. Проверьте файл SR Desktop.","О программе");
+        }
+    }
+    internal bool AskSettings(out bool alerts,out bool monitor,out int limit,out int volume,Action<int> preview,string appVersion=null) {
+        using(var dlg=new Form {Text="Настройки",BackColor=Ink,ForeColor=Light,
             FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterParent,
             MaximizeBox=false,MinimizeBox=false,ShowInTaskbar=false,AutoScaleMode=AutoScaleMode.None,
-            ClientSize=new Size(D(444),D(320))}) {
-            var windows=Option(dlg,14,96,"Встроенные уведомления Windows",
-                "Windows покажет уведомление о новой онлайн-брони или её отмене.",book.WindowsAlerts);
-            var background=Option(dlg,116,138,"Уведомления из неактивных профилей",
-                "Программа отслеживает новые брони и отмены в других профилях, чтобы вы могли получать уведомления, не переключаясь между ними.",book.Monitor,
-                "Внимание! Расход оперативной памяти возрастёт.");
+            AutoScroll=true,ClientSize=new Size(D(490),D(564))}) {
+            var card=Color.FromArgb(53,51,48);
+            Action<int,int> surface=(top,height)=>{
+                dlg.Paint+=(sender,e)=>{
+                    int x=D(18)+dlg.AutoScrollPosition.X,y=D(top)+dlg.AutoScrollPosition.Y;
+                    int w=D(454),h=D(height),d=D(28);
+                    using(var path=new GraphicsPath()) using(var brush=new SolidBrush(card)) {
+                        path.AddArc(x,y,d,d,180,90); path.AddArc(x+w-d,y,d,d,270,90);
+                        path.AddArc(x+w-d,y+h-d,d,d,0,90); path.AddArc(x,y+h-d,d,d,90,90);
+                        path.CloseFigure();
+                        e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+                        e.Graphics.FillPath(brush,path);
+                    }
+                };
+            };
+            Func<int,int,int,int,string,Label> label=(left,top,width,height,text)=>{
+                var line=new Label {Text=text,Font=Face(14),ForeColor=Muted,BackColor=card};
+                line.SetBounds(D(left),D(top),D(width),D(height));
+                dlg.Controls.Add(line);
+                return line;
+            };
+            Func<int,string,bool,CheckBox> option=(y,title,enabled)=>{
+                var toggle=new SettingSwitch {Text=title,Checked=enabled,Font=Face(16,true),Cursor=Cursors.Hand,
+                    BackColor=card,FlatStyle=FlatStyle.Flat,AccessibleName=title};
+                toggle.FlatAppearance.CheckedBackColor=card;
+                toggle.FlatAppearance.MouseOverBackColor=Color.FromArgb(65,62,57);
+                toggle.SetBounds(D(36),D(y),D(416),D(30));
+                dlg.Controls.Add(toggle);
+                return toggle;
+            };
+            var header=label(22,15,440,32,"Настройки приложения");
+            header.BackColor=Ink; header.ForeColor=Light; header.Font=Face(22,true);
+            var windows=option(68,"Уведомления Windows",book.WindowsAlerts);
+            label(36,99,416,25,"Баннеры о новых онлайн-бронях и отменах.");
+            var background=option(141,"Отслеживание неактивных профилей",book.Monitor);
+            label(36,173,416,45,"Получайте брони и отмены из других профилей. Каждый фоновый профиль занимает память.");
+            surface(56,169);
+            var sound=label(36,244,265,26,"Громкость приложения");
+            sound.Font=Face(16,true); sound.ForeColor=Light;
+            var value=label(310,244,142,26,"");
+            value.TextAlign=ContentAlignment.TopRight; value.ForeColor=Gold;
+            var slider=new VolumeBar {Minimum=0,Maximum=100,Value=book.Volume,TickStyle=TickStyle.None,
+                BackColor=card,AutoSize=false,LargeChange=10,AccessibleName=sound.Text};
+            slider.SetBounds(D(30),D(272),D(428),D(32));
+            slider.ValueChanged+=delegate {
+                value.Text=slider.Value==0?"Без звука":slider.Value+" %";
+                preview(slider.Value);
+            };
+            value.Text=slider.Value==0?"Без звука":slider.Value+" %";
+            dlg.Controls.Add(slider);
+            surface(233,76);
+            var heading=label(36,345,236,26,"Лимит ОЗУ для профилей");
+            heading.Font=Face(16,true); heading.ForeColor=Light;
+            var memory=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,Font=Face(15),
+                FlatStyle=FlatStyle.Flat,BackColor=Ink,ForeColor=Gold,AccessibleName=heading.Text};
+            memory.SetBounds(D(280),D(341),D(172),D(32));
+            memory.DrawMode=DrawMode.OwnerDrawFixed;
+            memory.ItemHeight=D(24);
+            memory.DrawItem+=(sender,e)=>{
+                if(e.Index<0) return;
+                bool selected=(e.State&DrawItemState.Selected)!=0;
+                using(var fill=new SolidBrush(selected?Color.FromArgb(75,65,38):Ink))
+                    e.Graphics.FillRectangle(fill,e.Bounds);
+                var textArea=Rectangle.Inflate(e.Bounds,-D(4),0);
+                TextRenderer.DrawText(e.Graphics,memory.Items[e.Index].ToString(),memory.Font,textArea,
+                    selected?Gold:Light,TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine);
+                e.DrawFocusRectangle();
+            };
+            foreach(int gb in ProfileBook.Limits) memory.Items.Add(gb==0?"Без ограничения":gb+" ГБ");
+            dlg.Controls.Add(memory);
+            label(36,380,418,24,book.Hardware);
+            label(36,404,418,24,"Общий для всех профилей. Действует после перезапуска.");
+            var note=label(36,434,418,46,"");
+            memory.SelectedIndexChanged+=delegate {
+                int gb=ProfileBook.Limits[memory.SelectedIndex];
+                note.ForeColor=gb==0?Muted:Gold;
+                note.Text=gb==0?"Windows управляет памятью автоматически.":
+                    (gb<4?"При лимите менее 4 ГБ работа может замедлиться. ":"")+
+                    "Если памяти не хватит, приложение может закрыться.";
+            };
+            memory.SelectedIndex=Array.IndexOf(ProfileBook.Limits,book.LimitGB);
+            surface(321,166);
+            var about=new PanelButton {Text="О программе",Font=Face(14),ForeColor=Muted,BackColor=Ink,
+                FlatStyle=FlatStyle.Flat,Cursor=Cursors.Hand};
+            about.FlatAppearance.BorderSize=0;
+            about.FlatAppearance.MouseOverBackColor=card;
+            about.FlatAppearance.MouseDownBackColor=Color.FromArgb(65,63,59);
+            about.SetBounds(D(18),D(500),D(124),D(26));
+            about.TextAlign=ContentAlignment.MiddleLeft;
+            Round(about,6);
+            about.Click+=delegate { About(dlg,appVersion); };
+            dlg.Controls.Add(about);
+            var version=label(21,527,174,24,"SR Desktop "+ShellVersion);
+            version.BackColor=Ink;
+            version.ForeColor=Color.FromArgb(165,161,154);
             var cancel=Make("Отмена",Color.FromArgb(65,63,59),Light,15);
             var ok=Make("Сохранить",Gold,Ink,15);
-            cancel.SetBounds(D(156),D(262),D(120),D(42)); ok.SetBounds(D(286),D(262),D(134),D(42));
+            cancel.SetBounds(D(204),D(504),D(120),D(42)); ok.SetBounds(D(336),D(504),D(136),D(42));
             Round(cancel,11); Round(ok,11);
             cancel.DialogResult=DialogResult.Cancel; ok.DialogResult=DialogResult.OK;
             dlg.AcceptButton=ok; dlg.CancelButton=cancel;
             dlg.Controls.AddRange(new Control[]{cancel,ok});
-            bool saved=dlg.ShowDialog(this)==DialogResult.OK;
+            bool saved;
+            monitorSwitch=background;
+            try { saved=dlg.ShowDialog(FindForm())==DialogResult.OK; }
+            finally { monitorSwitch=null; }
             alerts=windows.Checked; monitor=background.Checked;
+            volume=slider.Value;
+            limit=ProfileBook.Limits[memory.SelectedIndex];
             return saved;
         }
     }
-    internal string AskName(Restaurant item) {
+    internal ProfileBook.AddChoice ConfirmProfileLoad() {
+        using(var dlg=new Form {Text="Добавление профиля",Icon=Desktop.Branding.App,
+            FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterParent,
+            MaximizeBox=false,MinimizeBox=false,ShowInTaskbar=false,BackColor=Ink,ForeColor=Light,
+            AutoScaleMode=AutoScaleMode.None,AutoScroll=true,ClientSize=new Size(D(470),D(300))}) {
+            var title=new Label {Text="Отслеживание профилей",Font=Face(21,true)};
+            title.SetBounds(D(24),D(19),D(422),D(32));
+            var message=new Label {Font=Face(16),Text="Добавление большего количества профилей с включенной настройкой отслеживания может повлиять на производительность системы, все равно продолжить?"};
+            message.SetBounds(D(24),D(61),D(422),D(90));
+            var hint=new Label {Font=Face(14),ForeColor=Muted,Text="Отключить отслеживание профилей можно в настройках программы."};
+            hint.SetBounds(D(24),D(153),D(422),D(42));
+            var skip=new CheckBox {Text="Больше не спрашивать",Font=Face(15),Cursor=Cursors.Hand};
+            skip.SetBounds(D(24),D(198),D(400),D(28));
+            var cancel=Make("Отмена",Color.FromArgb(70,67,63),Light,15);
+            var ok=Make("Продолжить",Gold,Ink,15);
+            cancel.SetBounds(D(156),D(236),D(126),D(44));
+            ok.SetBounds(D(294),D(236),D(152),D(44));
+            Round(cancel,11); Round(ok,11);
+            cancel.DialogResult=DialogResult.Cancel;
+            ok.DialogResult=DialogResult.OK;
+            dlg.Controls.AddRange(new Control[]{title,message,hint,skip,cancel,ok});
+            dlg.CancelButton=cancel;
+            dlg.ActiveControl=cancel;
+            if(dlg.ShowDialog(FindForm())!=DialogResult.OK) return ProfileBook.AddChoice.Cancel;
+            return skip.Checked?ProfileBook.AddChoice.DoNotAsk:ProfileBook.AddChoice.Continue;
+        }
+    }
+    internal string AskName(Restaurant item,out string model) {
         using(var dlg=new Form { Text=item==null?"Добавить профиль":"Переименовать профиль",
             FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterParent,
             MaximizeBox=false,MinimizeBox=false,ShowInTaskbar=false,BackColor=Ink,ForeColor=Light,
-            AutoScaleMode=AutoScaleMode.None,ClientSize=new Size(D(380),D(176)) }) {
+            AutoScaleMode=AutoScaleMode.None,AutoScroll=true,ClientSize=new Size(D(420),D(276)) }) {
             var label=new Label {Text="Название профиля",Font=Face(15,true)};
-            label.SetBounds(D(20),D(16),D(340),D(26));
-            var field=new TextBox { Font=Face(17),MaxLength=32,Text=item==null?"":item.Name };
-            field.SetBounds(D(20),D(50),D(340),D(36));
+            label.SetBounds(D(20),D(16),D(380),D(25));
+            var field=new TextBox { Font=Face(17),MaxLength=32,Text=item==null?"":item.Name,AccessibleName=label.Text };
+            field.SetBounds(D(20),D(45),D(380),D(36));
+            var deviceLabel=new Label {Text="Модель устройства",Font=Face(15,true)};
+            deviceLabel.SetBounds(D(20),D(90),D(380),D(25));
+            var device=new TextBox {Font=Face(17),MaxLength=40,AccessibleName=deviceLabel.Text,
+                Text=item==null?Restaurant.DefaultModel:item.Model};
+            device.SetBounds(D(20),D(119),D(380),D(36));
+            var hint=new Label {Font=Face(14),ForeColor=Muted};
+            hint.SetBounds(D(20),D(159),D(380),D(46));
             var ok=Make(item==null?"Добавить":"Сохранить",Gold,Ink,15);
             var no=Make("Отмена",Color.FromArgb(70,67,63),Light,15);
-            no.SetBounds(D(98),D(110),D(120),D(44)); ok.SetBounds(D(230),D(110),D(130),D(44));
+            no.SetBounds(D(138),D(212),D(120),D(44)); ok.SetBounds(D(270),D(212),D(130),D(44));
+            Action validate=delegate {
+                try {
+                    ProfileBook.ValidModel(device.Text);
+                    hint.ForeColor=Muted;
+                    hint.Text=item==null?"Если оставить поле пустым, будет указано Windows.":
+                        "Пустое поле вернёт Windows. Модель изменится при следующем открытии профиля.";
+                    ok.Enabled=true;
+                } catch(InvalidDataException error) {
+                    hint.ForeColor=Gold; hint.Text=error.Message; ok.Enabled=false;
+                }
+            };
+            device.TextChanged+=delegate {validate();};
+            validate();
             ok.DialogResult=DialogResult.OK; no.DialogResult=DialogResult.Cancel;
             dlg.AcceptButton=ok; dlg.CancelButton=no;
-            dlg.Controls.AddRange(new Control[]{field,label,no,ok});
+            dlg.Controls.AddRange(new Control[]{field,device,label,deviceLabel,hint,no,ok});
             dlg.Shown+=delegate { field.Focus(); field.SelectAll(); };
-            return dlg.ShowDialog(this)==DialogResult.OK?field.Text:null;
+            bool saved=dlg.ShowDialog(FindForm())==DialogResult.OK;
+            model=saved?ProfileBook.ValidModel(device.Text):null;
+            return saved?field.Text:null;
         }
     }
     protected override void Dispose(bool disposing) {
         if(disposing) {
-            anchor=IntPtr.Zero;
-            if(hook!=IntPtr.Zero) {UnhookWinEvent(hook);hook=IntPtr.Zero;}
             tips.Dispose(); small.Dispose();
         }
         base.Dispose(disposing);
@@ -461,5 +849,56 @@ internal sealed partial class ProfilePanel : Form {
             }
             TextRenderer.DrawText(e.Graphics,detail,parent.small,r,active?Gold:Muted,flags);
         }
+    }
+}
+
+internal sealed class DesktopFrame : Form {
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr window);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window,int index);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window,IntPtr after,int x,int y,int width,int height,uint flags);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window,int command);
+    internal readonly Panel Surface=new Panel {Dock=DockStyle.Fill,BackColor=Color.FromArgb(34,33,31)};
+    IntPtr child;
+    internal DesktopFrame(ProfilePanel panel,string name,Rectangle normal,bool maximized) {
+        AutoScaleMode=AutoScaleMode.None;
+        StartPosition=FormStartPosition.Manual;
+        Text="СмартРезерв · "+name;
+        Icon=Desktop.Branding.App;
+        var area=(normal.IsEmpty?Screen.PrimaryScreen:Screen.FromRectangle(normal)).WorkingArea;
+        float scale;
+        using(var g=CreateGraphics()) scale=g.DpiX/96f;
+        MinimumSize=new Size(Math.Min(area.Width,(int)(680*scale)),Math.Min(area.Height,(int)(360*scale)));
+        if(normal.IsEmpty || !area.IntersectsWith(normal)) {
+            ClientSize=new Size((int)(1592*scale),(int)(800*scale));
+            Size=new Size(Math.Min(Width,area.Width),Math.Min(Height,area.Height));
+            Location=new Point(area.Left+(area.Width-Width)/2,area.Top+(area.Height-Height)/2);
+        } else Bounds=normal;
+        panel.Dock=DockStyle.Right;
+        Controls.Add(Surface);
+        Controls.Add(panel);
+        Surface.Resize+=delegate { Fit(); };
+        if(maximized) WindowState=FormWindowState.Maximized;
+    }
+    internal void Embed(System.Diagnostics.ProcessStartInfo start) {
+        start.EnvironmentVariables["WINAPK_EMBED_PARENT"]=Surface.Handle.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+    internal bool Present(IntPtr window) {
+        // IsWindowVisible is false until the enclosing frame is shown.
+        if(window==IntPtr.Zero || GetParent(window)!=Surface.Handle || (GetWindowLong(window,-16)&0x10000000)==0) return false;
+        child=window;
+        Show();
+        Fit();
+        return true;
+    }
+    void Fit() {
+        var size=Surface.ClientSize;
+        if(child!=IntPtr.Zero && size.Width>0 && size.Height>0 && WindowState!=FormWindowState.Minimized &&
+           GetParent(child)==Surface.Handle)
+            SetWindowPos(child,IntPtr.Zero,0,0,size.Width,size.Height,0x4014); // async, preserve focus and Z order
+    }
+    internal void BringBack() {
+        if(!Visible) return;
+        if(WindowState==FormWindowState.Minimized) ShowWindow(Handle,9); // SW_RESTORE keeps previous maximization
+        Activate();
     }
 }

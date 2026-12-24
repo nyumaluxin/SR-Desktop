@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -39,7 +40,22 @@ internal static class DesktopLog {
         public ulong total,free,commitLimit,commitFree,virtualSize,virtualFree,extended;
     }
     [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref Memory m);
+    internal static bool PhysicalMemory(out ulong total,out ulong used) {
+        var m=new Memory {size=(uint)Marshal.SizeOf(typeof(Memory))};
+        total=used=0;
+        if(!GlobalMemoryStatusEx(ref m) || m.total==0 || m.free>m.total) return false;
+        total=m.total;
+        used=m.total-m.free;
+        return true;
+    }
     [DllImport("kernel32.dll")] static extern bool IsProcessorFeaturePresent(uint feature);
+    [DllImport("kernel32.dll")] static extern bool GetPhysicallyInstalledSystemMemory(out ulong kb);
+    internal static ulong InstalledMiB() {
+        ulong kb;
+        if(GetPhysicallyInstalledSystemMemory(out kb)) return kb>>10;
+        var m=new Memory {size=(uint)Marshal.SizeOf(typeof(Memory))};
+        return GlobalMemoryStatusEx(ref m)?m.total>>20:0;
+    }
     static string Ram() {
         var m=new Memory {size=(uint)Marshal.SizeOf(typeof(Memory))};
         return GlobalMemoryStatusEx(ref m) ? "ram="+(m.total>>20)+" available="+(m.free>>20)+
@@ -70,6 +86,9 @@ internal static class DesktopLog {
             if(machine=="PC pending") Identify();
             Sample();
             Flush(false);
+#if SR_PROFILES
+            Checkpoint();
+#endif
         },null,0,30000);
     }
     internal static void Save() {
@@ -78,12 +97,18 @@ internal static class DesktopLog {
     }
     static void Unhandled(object sender,UnhandledExceptionEventArgs args) {
         Fault("unhandled",args.ExceptionObject as Exception);
+#if SR_PROFILES
+        Checkpoint();
+#endif
         Flush(true);
     }
     internal static void Stop(int result) {
         if(!active) return;
         AppDomain.CurrentDomain.UnhandledException-=Unhandled;
         timer.Dispose();
+#if SR_PROFILES
+        EndSession();
+#endif
         if(shortcut!=null) shortcut.Dispose();
         Event("launcher exit="+result);
         Flush(true);
@@ -144,7 +169,12 @@ internal static class DesktopLog {
         lock(gate) return pid==own || children.ContainsKey(pid);
     }
     internal static void SampleSoon() {
-        if(active) ThreadPool.QueueUserWorkItem(delegate { Sample(); });
+        if(active) ThreadPool.QueueUserWorkItem(delegate {
+            Sample();
+#if SR_PROFILES
+            Checkpoint();
+#endif
+        });
     }
     static void Sample() {
         lock(sampling) {
@@ -183,6 +213,86 @@ internal static class DesktopLog {
     // A single local recovery copy survives an error followed by a restart.
     // Coalesce bursts and replace atomically. Manual exports belong to the user.
     static readonly object disk=new object();
+#if SR_PROFILES
+    // Only a protected snapshot from the interrupted run can be offered.
+    // last-error.log also contains handled errors and is never an upload source.
+    static readonly byte[] purpose=Encoding.UTF8.GetBytes("SR Desktop crash v1");
+    static string session;
+    internal static string TakeInterrupted(out DateTime when) {
+        when=DateTime.Now;
+        lock(disk) {
+            string path=Path.Combine(folder,"session.bin");
+            try {
+                if(!File.Exists(path)) return null;
+                byte[] bytes;
+                using(var stream=File.OpenRead(Trial110.Safe(path))) {
+                    if(stream.Length<1 || stream.Length>1024*1024) return null;
+                    bytes=new BinaryReader(stream).ReadBytes((int)stream.Length);
+                }
+                var plain=ProtectedData.Unprotect(bytes,purpose,DataProtectionScope.CurrentUser);
+                var stamp=new DateTime(BitConverter.ToInt64(plain,0),DateTimeKind.Utc);
+                if(stamp<DateTime.UtcNow.AddDays(-7) || stamp>DateTime.UtcNow.AddMinutes(1)) return null;
+                var report=new UTF8Encoding(false,true).GetString(plain,8,plain.Length-8);
+                if(!report.StartsWith("SR Desktop | ",StringComparison.Ordinal)) return null;
+                when=stamp.ToLocalTime();
+                return report+Environment.NewLine+"[previous session interrupted]";
+            } catch(Exception ex) {
+                Event("session unavailable hr="+ex.HResult);
+                return null;
+            } finally { ClearSession(path); }
+        }
+    }
+    static void ClearSession(string path) {
+        try { if(File.Exists(path)) File.Delete(Trial110.Safe(path)); }
+        catch(Exception ex) { Event("session cleanup hr="+ex.HResult); }
+    }
+    internal static void BeginSession() {
+        if(machine=="PC pending") Identify();
+        lock(disk) {
+            session=Path.Combine(folder,"session.bin");
+            Checkpoint();
+        }
+    }
+    internal static void EndSession() {
+        lock(disk) {
+            if(session!=null) {
+                ClearSession(session);
+                ClearSession(session+".tmp");
+            }
+            session=null;
+        }
+    }
+    static void Checkpoint() {
+        lock(disk) {
+            if(session==null) return;
+            string tmp=session+".tmp";
+            try {
+                EnsureFolder();
+                ClearSession(tmp);
+                var data=BitConverter.GetBytes(DateTime.UtcNow.Ticks).Concat(Encoding.UTF8.GetBytes(Report())).ToArray();
+                var bytes=ProtectedData.Protect(data,purpose,DataProtectionScope.CurrentUser);
+                using(var stream=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                    stream.Write(bytes,0,bytes.Length);
+                if(File.Exists(session)) File.Replace(Trial110.Safe(tmp),Trial110.Safe(session),null);
+                else File.Move(Trial110.Safe(tmp),session);
+            } catch(Exception ex) {
+                Event("session write hr="+ex.HResult);
+                ClearSession(tmp);
+            }
+        }
+    }
+#endif
+    static void EnsureFolder() {
+        string root=Path.GetDirectoryName(folder);
+        string parent=Path.GetDirectoryName(root);
+        Trial110.Safe(Path.GetDirectoryName(parent));
+        Directory.CreateDirectory(parent);
+        Trial110.Safe(parent);
+        Directory.CreateDirectory(root);
+        Trial110.Safe(root);
+        Directory.CreateDirectory(folder);
+        Trial110.Safe(folder);
+    }
     static void Flush(bool force) {
         lock(disk) {
             try {
@@ -195,14 +305,7 @@ internal static class DesktopLog {
                     if(!dirty || (!force && clock.ElapsedMilliseconds-lastWrite<10000)) return;
                     lastWrite=clock.ElapsedMilliseconds; dirty=false;
                 }
-                string root=Path.GetDirectoryName(folder);
-                string parent=Path.GetDirectoryName(root);
-                Trial110.Safe(Path.GetDirectoryName(parent));
-                Directory.CreateDirectory(parent);
-                Trial110.Safe(parent);
-                Directory.CreateDirectory(root);
-                Trial110.Safe(root);
-                Directory.CreateDirectory(folder);
+                EnsureFolder();
                 string tmp=Path.Combine(Trial110.Safe(folder),"last-error.tmp");
                 if(File.Exists(tmp)) File.Delete(Trial110.Safe(tmp));
                 Write(tmp,Report());

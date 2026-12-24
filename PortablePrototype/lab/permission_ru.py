@@ -3,6 +3,22 @@ import json
 import re
 
 TEXT = {
+    "Do you want to install this app?": "Установить приложение?",
+    "Do you want to update this app?": "Обновить приложение?",
+    "{0} asks to install it.": "Запрос на установку от {0}.",
+    "{0} asks to update it with the copy it has ({1}).": "{0} предлагает обновление ({1}).",
+    "{0} asks to install it. It asks for: {1}.": "{0} запрашивает установку. Разрешения: {1}.",
+    "{0} asks to install another app right after the last one.": "{0} сразу запрашивает установку ещё одного приложения.",
+    "{0} asks to install it. Who signed it could not be checked.": "{0} запрашивает установку. Не удалось проверить издателя.",
+    "Install": "Установить",
+    "Update": "Обновить",
+    "Cancel": "Отмена",
+    "Show details": "Подробнее",
+    "Hide details": "Скрыть подробности",
+    "Installing…": "Устанавливаем…",
+    "Getting the app's name and icon…": "Получаем название и значок…",
+    "Converting the app's code. This happens once.": "Подготавливаем приложение к первому запуску…",
+    "Getting Win.apk ready. This happens once.": "Подготавливаем компоненты к первому запуску…",
     "Allow": "Разрешить",
     "Don't allow": "Не разрешать",
     "Precise location": "Точное местоположение",
