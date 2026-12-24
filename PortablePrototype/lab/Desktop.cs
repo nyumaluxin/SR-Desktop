@@ -19,13 +19,21 @@ using R = Trial110;
 #if SR_NATIVE_HOST
 public static class DesktopEntry {
     public static int Run(string mode) {
-#if SR_PROFILES
+        // The native CLR host can cache legacy path handling before managed entry.
+        // Set the framework target before any System.IO calls in the new domain.
+        var setup=new AppDomainSetup {TargetFrameworkName=".NETFramework,Version=v4.8"};
+        var domain=AppDomain.CreateDomain("SR Desktop",null,setup);
+        try {
+            return domain.ExecuteAssembly(typeof(DesktopEntry).Assembly.Location,
+                mode=="--preview"?new[]{"--preview"}:new string[0]);
+        } finally { AppDomain.Unload(domain); }
+    }
+    static int Main(string[] args) {
         ProfileBook.LongPaths();
-#endif
         using(var process=Process.GetCurrentProcess()) Desktop.PackagePath=process.MainModule.FileName;
         int result=4;
         var thread=new Thread(new ThreadStart(delegate {
-            try {result=Desktop.Main(mode=="--preview"?new[]{"--preview"}:new string[0]);}
+            try {result=Desktop.Main(args);}
             catch(Exception ex) {MessageBox.Show("Ошибка запуска. Код "+ex.HResult,"SR Desktop");}
         }));
         thread.SetApartmentState(ApartmentState.STA);
@@ -414,7 +422,7 @@ internal sealed partial class Desktop : Form {
     }
     // Reading the embedded ZIP through the CLR touches the entire mapped EXE.
     // Keep reads inside the ZIP and release the file buffer after extraction.
-    sealed class PayloadStream : Stream {
+    internal sealed class PayloadStream : Stream {
         readonly FileStream file;
         readonly long start, size;
         internal PayloadStream() {

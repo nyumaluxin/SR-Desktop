@@ -233,7 +233,7 @@ def build(profiles=False, logs=False, feedback=False, *, isolated=False, vm=Fals
         if vm216:
             extras.extend(["/define:SR_VM_216", LAB/"VmUpdate216.cs"])
         core=Path(tmp)/"DesktopCore.dll" if profiles else exe
-        managed=["/target:library","/define:SR_NATIVE_HOST"] if profiles else [
+        managed=["/target:winexe","/main:DesktopEntry","/define:SR_NATIVE_HOST"] if profiles else [
             "/target:winexe","/main:Desktop","/win32icon:"+str(icon),"/resource:"+str(bundle)+",payload"]
         subprocess.run([csc,"/nologo",*managed,"/platform:x64","/codepage:65001",
                         "/define:SR_DESKTOP;SR_PUSH","/r:System.IO.Compression.dll",

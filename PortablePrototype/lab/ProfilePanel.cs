@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.IO.Compression;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -347,7 +348,169 @@ internal sealed partial class ProfilePanel : UserControl {
             dlg.ShowDialog(FindForm());
         }
     }
-    internal bool AskSettings(out bool alerts,out bool monitor,out int limit,out int volume,Action<int> preview) {
+    static string ShellVersion {
+        get {
+            var version=typeof(ProfilePanel).Assembly.GetName().Version;
+            return version.ToString(version.Revision==0?3:4);
+        }
+    }
+    Form InfoWindow(string title,int width,int height) {
+        var area=Screen.FromControl(this).WorkingArea;
+        var dialog=new Form {Text=title,Icon=Desktop.Branding.App,BackColor=Ink,ForeColor=Light,
+            StartPosition=FormStartPosition.CenterParent,FormBorderStyle=FormBorderStyle.FixedDialog,
+            ShowInTaskbar=false,MaximizeBox=false,MinimizeBox=false,AutoScaleMode=AutoScaleMode.None,
+            AutoScroll=true,ClientSize=new Size(D(width),D(height))};
+        dialog.MaximumSize=area.Size;
+        return dialog;
+    }
+    void About(Form owner,string appVersion) {
+        using(var dialog=InfoWindow("О программе",490,452))
+        using(var stream=typeof(ProfilePanel).Assembly.GetManifestResourceStream("logo"))
+        using(var logo=new Bitmap(stream)) {
+            Action<Control,int,int,int,int> place=(control,x,y,w,h)=>{
+                control.SetBounds(D(x),D(y),D(w),D(h));
+                dialog.Controls.Add(control);
+            };
+            place(new PictureBox {Image=logo,SizeMode=PictureBoxSizeMode.Zoom},24,23,56,56);
+            place(new Label {Text="SR Desktop",Font=Face(24,true)},94,18,350,34);
+            place(new Label {Text="СмартРезерв для Windows",Font=Face(15),ForeColor=Muted},95,54,350,26);
+            var card=new Panel {BackColor=Color.FromArgb(53,51,48)};
+            place(card,20,98,450,90);
+            Round(card,14);
+            Action<int,string,string> row=(y,title,value)=>{
+                card.Controls.Add(new Label {Text=title,Font=Face(15),TextAlign=ContentAlignment.MiddleLeft,
+                    Bounds=new Rectangle(D(15),D(y),D(210),D(34))});
+                card.Controls.Add(new Label {Text=value,Font=Face(15,true),ForeColor=Gold,
+                    TextAlign=ContentAlignment.MiddleRight,Bounds=new Rectangle(D(225),D(y),D(210),D(34))});
+            };
+            row(8,"Оболочка SR Desktop",ShellVersion);
+            row(48,"СмартРезерв",String.IsNullOrEmpty(appVersion)?"Версия неизвестна":appVersion);
+            place(new Label {Text="Win.apk 1.1.0 — israel2176\nMac.apk — Kaleb Simpson и участники проекта",
+                Font=Face(14),ForeColor=Muted},22,202,446,46);
+            place(new Label {Text="Изменённый движок распространяется по GNU AGPLv3 без гарантий. Вы можете изучать, изменять и передавать его на условиях лицензии.",
+                Font=Face(14),ForeColor=Muted},22,249,446,65);
+            var licenses=Make("Лицензии и авторы",Gold,Ink,15);
+            var sources=Make("Релизы на GitHub",Color.FromArgb(65,63,59),Light,15);
+            place(licenses,20,325,218,44); place(sources,250,325,220,44);
+            Round(licenses,11); Round(sources,11);
+            licenses.Click+=delegate { ShowLicenses(dialog); };
+            sources.Click+=delegate {
+                try {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                        "https://github.com/nyumaluxin/SR-Desktop/releases") {UseShellExecute=true});
+                } catch(System.ComponentModel.Win32Exception) {
+                    MessageBox.Show(dialog,"Не удалось открыть браузер. Адрес страницы сборок\nhttps://github.com/nyumaluxin/SR-Desktop/releases","Исходники");
+                }
+            };
+            place(new Label {Text="Исходники опубликованных версий — в ZIP-файлах релизов.",
+                Font=Face(13),ForeColor=Muted,TextAlign=ContentAlignment.MiddleCenter},16,374,458,24);
+            var close=Make("Закрыть",Ink,Light,15);
+            close.DialogResult=DialogResult.Cancel;
+            place(close,175,402,140,40);
+            dialog.CancelButton=close;
+            dialog.ShowDialog(owner);
+        }
+    }
+    void ShowLicenses(Form owner) {
+        try {
+            using(var stream=new Desktop.PayloadStream())
+            using(var zip=new ZipArchive(stream,ZipArchiveMode.Read))
+            using(var dialog=InfoWindow("Лицензии и авторы",660,526)) {
+                var list=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,FlatStyle=FlatStyle.Flat,
+                    Font=Face(15),AccessibleName="Документ",ForeColor=Gold,BackColor=Color.FromArgb(53,51,48),
+                    MaxDropDownItems=12,IntegralHeight=true,DrawMode=DrawMode.OwnerDrawFixed,ItemHeight=D(26)};
+                list.DrawItem+=(sender,e)=>{
+                    if(e.Index<0) return;
+                    bool selected=(e.State&DrawItemState.Selected)!=0;
+                    using(var brush=new SolidBrush(selected?Color.FromArgb(75,65,38):list.BackColor))
+                        e.Graphics.FillRectangle(brush,e.Bounds);
+                    TextRenderer.DrawText(e.Graphics,list.Items[e.Index].ToString(),list.Font,
+                        Rectangle.Inflate(e.Bounds,-D(4),0),selected?Gold:Light,
+                        TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
+                };
+                list.SetBounds(D(20),D(20),D(620),D(32));
+                var documents=new System.Collections.Generic.List<ZipArchiveEntry>();
+                Action<string,ZipArchiveEntry> add=(title,entry)=>{
+                    if(entry==null) throw new InvalidDataException();
+                    documents.Add(entry);
+                    list.Items.Add(title);
+                };
+                add("Win.apk и Mac.apk · GNU AGPLv3",zip.GetEntry("Win.apk/LICENSE.txt"));
+                add("Сторонние компоненты · авторы и лицензии",zip.GetEntry("Win.apk/THIRD_PARTY_NOTICES.txt"));
+                add("Java · Eclipse Temurin",zip.GetEntry("Win.apk/jre/NOTICE"));
+                foreach(var entry in zip.Entries) {
+                    string path=entry.FullName;
+                    if(path.StartsWith("Win.apk/bin/licenses/",StringComparison.Ordinal) ||
+                       path.StartsWith("Win.apk/clang/licenses/",StringComparison.Ordinal) ||
+                       path.StartsWith("Win.apk/jre/legal/",StringComparison.Ordinal))
+                        add(path.Substring(8).Replace("bin/licenses/","").Replace("clang/licenses/","LLVM · ")
+                            .Replace("jre/legal/","Java · "),entry);
+                }
+                var body=new RichTextBox {ReadOnly=true,DetectUrls=false,Font=Face(15),BackColor=Ink,
+                    ForeColor=Light,BorderStyle=BorderStyle.None,AccessibleName="Текст документа"};
+                body.SetBounds(D(20),D(64),D(620),D(384));
+                var close=Make("Закрыть",Gold,Ink,15);
+                close.SetBounds(D(504),D(465),D(136),D(42)); Round(close,11);
+                close.DialogResult=DialogResult.Cancel;
+                dialog.CancelButton=close;
+                dialog.Controls.AddRange(new Control[]{list,body,close});
+                var folder=Make("Открыть папку Chromium",Ink,Gold,15);
+                folder.SetBounds(D(20),D(465),D(250),D(42));
+                var search=new TextBox {Font=Face(15),ForeColor=Light,BackColor=list.BackColor,
+                    AccessibleName="Поиск по тексту",MaxLength=128,BorderStyle=BorderStyle.FixedSingle};
+                search.SetBounds(D(20),D(474),D(280),D(28));
+                var find=Make("Найти далее",Ink,Gold,15);
+                find.SetBounds(D(310),D(465),D(144),D(42));
+                find.Click+=delegate {
+                    if(search.Text.Length==0) {search.Focus();return;}
+                    int start=body.SelectionStart+body.SelectionLength;
+                    if(body.Find(search.Text,start,RichTextBoxFinds.None)<0 &&
+                       body.Find(search.Text,0,RichTextBoxFinds.None)<0) {
+                        MessageBox.Show(dialog,"Совпадений нет.","Поиск");
+                        search.Focus();
+                    } else {body.Focus();body.ScrollToCaret();}
+                };
+                search.KeyDown+=(sender,e)=>{
+                    if(e.KeyCode==Keys.Enter) { e.SuppressKeyPress=true; find.PerformClick(); }
+                };
+                dialog.Controls.AddRange(new Control[]{folder,search,find});
+                list.SelectedIndexChanged+=delegate {
+                    var entry=documents[list.SelectedIndex];
+                    bool chromium=entry.Name=="LICENSES.chromium.html";
+                    folder.Visible=chromium;
+                    search.Visible=find.Visible=!chromium;
+                    try {
+                        if(chromium) {
+                            body.Text="Лицензии Chromium, ANGLE и SwiftShader\n\nНажмите «Открыть папку Chromium» и откройте файл LICENSES.chromium.html в браузере. Интернет не нужен.";
+                            return;
+                        }
+                        if(entry.Length>1024*1024) throw new InvalidDataException();
+                        using(var reader=new StreamReader(entry.Open())) body.Text=reader.ReadToEnd();
+                        body.Select(0,0);
+                        body.ScrollToCaret();
+                    } catch(IOException) { body.Text="Не удалось прочитать документ. Проверьте файл SR Desktop."; }
+                      catch(InvalidDataException) { body.Text="Документ повреждён. Проверьте файл SR Desktop."; }
+                };
+                folder.Click+=delegate {
+                    try {
+                        string path=Trial110.Safe(Path.Combine(Trial110.Root,@"Win.apk\bin\licenses"));
+                        System.Diagnostics.Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                            "explorer.exe"),"/select,\""+Trial110.Safe(Path.Combine(path,"LICENSES.chromium.html"))+"\"");
+                    } catch(Exception ex) {
+                        if(!(ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException ||
+                             ex is System.ComponentModel.Win32Exception)) throw;
+                        MessageBox.Show(dialog,"Не удалось открыть папку лицензий.","Лицензии и авторы");
+                    }
+                };
+                list.SelectedIndex=0;
+                dialog.ShowDialog(owner);
+            }
+        } catch(Exception ex) {
+            if(!(ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException)) throw;
+            MessageBox.Show(owner,"Не удалось открыть лицензии. Проверьте файл SR Desktop.","О программе");
+        }
+    }
+    internal bool AskSettings(out bool alerts,out bool monitor,out int limit,out int volume,Action<int> preview,string appVersion=null) {
         using(var dlg=new Form {Text="Настройки",BackColor=Ink,ForeColor=Light,
             FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterParent,
             MaximizeBox=false,MinimizeBox=false,ShowInTaskbar=false,AutoScaleMode=AutoScaleMode.None,
@@ -433,6 +596,19 @@ internal sealed partial class ProfilePanel : UserControl {
             };
             memory.SelectedIndex=Array.IndexOf(ProfileBook.Limits,book.LimitGB);
             surface(321,166);
+            var about=new PanelButton {Text="О программе",Font=Face(14),ForeColor=Muted,BackColor=Ink,
+                FlatStyle=FlatStyle.Flat,Cursor=Cursors.Hand};
+            about.FlatAppearance.BorderSize=0;
+            about.FlatAppearance.MouseOverBackColor=card;
+            about.FlatAppearance.MouseDownBackColor=Color.FromArgb(65,63,59);
+            about.SetBounds(D(18),D(500),D(124),D(26));
+            about.TextAlign=ContentAlignment.MiddleLeft;
+            Round(about,6);
+            about.Click+=delegate { About(dlg,appVersion); };
+            dlg.Controls.Add(about);
+            var version=label(21,527,174,24,"SR Desktop "+ShellVersion);
+            version.BackColor=Ink;
+            version.ForeColor=Color.FromArgb(165,161,154);
             var cancel=Make("Отмена",Color.FromArgb(65,63,59),Light,15);
             var ok=Make("Сохранить",Gold,Ink,15);
             cancel.SetBounds(D(204),D(504),D(120),D(42)); ok.SetBounds(D(336),D(504),D(136),D(42));

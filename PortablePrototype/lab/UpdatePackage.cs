@@ -8,7 +8,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
-[assembly: AssemblyVersion("0.4.3.0")]
+[assembly: AssemblyVersion("0.4.4.0")]
 internal sealed class UpdatePackage {
 #if SR_API
     internal const string Manifest="update-shared.signed", Channel="SR-Desktop-SharedApi-x64/1";

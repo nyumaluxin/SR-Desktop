@@ -843,20 +843,26 @@ internal sealed class Profiles : ApplicationContext {
         if(!Confirm("Удалить профиль «"+item.Name+"»?\n\nНа этом компьютере будут удалены вход, данные приложения и магазина этого профиля. Уведомления прекратятся. Восстановить локальные данные будет нельзя.")) return;
         if(item.Id==book.Current && !await Switch(book.Items.First(x=>x!=item),true)) return;
         await Stop(item);
-        Exception failure=null;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo failure=null;
         try {
             panel.Enabled=false;
             await Task.Run(delegate { CheckIdle(item,true); book.DeleteInactive(item); });
-        } catch(Exception ex) { failure=ex; }
+        } catch(Exception ex) { failure=System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex); }
         finally { panel.Enabled=true; }
-        if(failure!=null) { await Background(item); throw failure; }
+        if(failure!=null) { await Background(item); failure.Throw(); }
     }
     async Task Settings() {
         bool alerts,monitor;
         int limit,volume;
         bool oldAlerts=book.WindowsAlerts;
         try {
-            if(!panel.AskSettings(out alerts,out monitor,out limit,out volume,SetVolume)) return;
+#if SR_PILOT
+            string appVersion=SharedProbe.Version;
+#else
+            var installed=StoreVersion.Read(Data(book.Items.Single(x=>x.Id==book.Current)));
+            string appVersion=installed==null?null:installed.Name;
+#endif
+            if(!panel.AskSettings(out alerts,out monitor,out limit,out volume,SetVolume,appVersion)) return;
             if(memoryNotice.HasValue) monitor=false;
             foreach(var session in sessions.Values) session.Collect();
             book.Configure(alerts,monitor,limit,volume);
