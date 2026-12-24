@@ -43,6 +43,7 @@ sealed class Fake : HttpMessageHandler {
             foreach(var part in parts) {
                 total++;
                 Must(part.Headers.ContentDisposition.Name.Trim('"')=="file");
+                Must(part.Headers.ContentDisposition.FileName.Trim('"')==(mode=="crash"?"Crash-03012027.zip":"SmartReserve.zip"));
                 var compressed=await part.ReadAsByteArrayAsync();
                 Must(compressed.Length<log.Length);
                 using(var zip=new ZipArchive(new MemoryStream(compressed))) {
@@ -64,6 +65,9 @@ sealed class Fake : HttpMessageHandler {
         return new HttpResponseMessage(code){Content=new StringContent(result)};
     }
     static void Main() {
+        var crash=new Fake{mode="crash"};
+        Must(Feedback.Send(null,null,log,CancellationToken.None,crash,new DateTime(2027,1,3))
+            .GetAwaiter().GetResult()==345 && crash.count==3);
         foreach(string mode in new[]{"ok","optional","storage","blocked","missing","required"}) {
             var handler=new Fake{mode=mode};
             try {
@@ -93,6 +97,8 @@ with tempfile.TemporaryDirectory(prefix="Архив тест ",dir=BASE) as fold
     subprocess.run([csc,"/nologo","/out:Fake.exe","/r:System.Net.Http.dll","/r:System.Runtime.Serialization.dll",
                     "/r:System.IO.Compression.dll","Service.cs","Fake.cs"],cwd=tmp,check=True,timeout=30)
     subprocess.run([tmp/"Fake.exe"],cwd=tmp,check=True,timeout=15)
+    assert json.loads((tmp/"crash.json").read_text("utf-8-sig"))=={
+        "answer_type":"Баг","answer_text":"Crash-03012027","answer_file":[{"path":"/sample/SmartReserve.zip"}]}
     for mode in ("ok","optional"):
         expected={"answer_type":"Баг","answer_text":'synthetic \n"проверка"'}
         if mode=="ok":

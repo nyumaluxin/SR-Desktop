@@ -11,7 +11,6 @@ from desktop_env import launch_env
 
 root = BASE / "SmartReserve-110-DualQueue"
 exe = root / "SmartReserve.WinApk.exe"
-runtime = root / "Win.apk/bin/winapk-runtime.exe"
 probe = "com.macapk.gms.PushProbe"
 
 control = """
@@ -75,13 +74,28 @@ public class ProbeControl {
             }
         }
         if (!kinds.equals(List.of("FCM_NEW","FCM_CANCEL","FCM_OTHER"))) throw new AssertionError();
+        if (args.length == 1 && "1".equals(System.getenv("SR_TEST_REPLAY"))) {
+            kinds.clear();
+            Method frame = McsClient.class.getDeclaredMethod("handle", int.class, byte[].class);
+            frame.setAccessible(true);
+            Field acks = McsClient.class.getDeclaredField("unacked");
+            acks.setAccessible(true);
+            for (String id : List.of("first", "first", "second", "", "")) {
+                var message = Protobuf.writer().string(5, PushProbe.PACKAGE)
+                    .message(7, Protobuf.writer().string(1,"title").string(2,"Пришла новая онлайн бронь"));
+                if (!id.isEmpty()) message.string(9, id);
+                handle.invoke(client, message.toByteArray());
+                if (!id.isEmpty() && !((List<?>)acks.get(client)).contains(id)) throw new AssertionError("ack");
+                if (id.equals("first")) frame.invoke(client, 3, new byte[0]);
+            }
+            if (!kinds.equals(Collections.nCopies(4, "FCM_NEW"))) throw new AssertionError("redelivery");
+        }
         System.out.println("PROBE_OK");
     }
 }
 """
 
-with tempfile.TemporaryDirectory(prefix="Проверка приёмника ", dir=BASE) as folder:
-    tmp = Path(folder)
+def check_wrapper(tmp):
     subprocess.run([exe, "--check"], cwd=tmp, check=True, timeout=60)
     # Exercise the compiled wrapper, without executing any of its launch commands.
     guard = tmp / "Guard.cs"
@@ -127,15 +141,41 @@ class Guard {
             finally:
                 dummy.communicate(b"\n", timeout=5)
     print("Service detection and Desktop launch settings OK")
+
+
+def check_runtime(tmp, engine, replay=False, idle=False):
+    runtime = engine / "bin/winapk-runtime.exe"
     profile = tmp / "Win.apk"
     env = launch_env(profile, False)
     env.update(MACAPK_BROKER="0", MACAPK_LOG_LEVEL="5", SR110_TRAY="1", SR_PROBE_PROFILE="A")
+    env["SR_TEST_REPLAY"] = "1" if replay else "0"
     src = tmp / "ProbeControl.java"
     src.write_text(control, "utf8")
     subprocess.run([TOOLS / "jdk/jdk-21.0.13.1+2/bin/javac.exe", "-proc:none", "-encoding", "UTF-8",
-                    "-d", tmp, "-cp", root / "Win.apk/lib/*", src], cwd=tmp, env=env, check=True, timeout=40)
+                    "-d", tmp, "-cp", engine / "lib/*", src,
+                    *([Path(__file__).resolve().with_name("ServiceIdleTest.java")] if idle else [])],
+                   cwd=tmp, env=env, check=True, timeout=40)
+    if idle:
+        import uuid
+        data = tmp / "empty" / "Win.apk"
+        data.mkdir(parents=True)
+        isolated = launch_env(data, False)
+        isolated.update(MACAPK_BROKER="0", SR_PROBE_PROFILE="desktop-"+uuid.uuid4().hex)
+        for store in ("1", "0"):
+            result = subprocess.run([runtime, "--data", data, "--java-test", ".", "com.macapk.gms.ServiceIdleTest"],
+                                    cwd=tmp, env=dict(isolated, WINAPK_SR_STORE=store),
+                                    capture_output=True, timeout=260, creationflags=subprocess.CREATE_NO_WINDOW)
+            times = re.findall(rb"IDLE_OK (\d+)", result.stdout)
+            if result.returncode or (b"STORE_OK" not in result.stdout if store=="1" else len(times)!=2):
+                reasons = re.findall(rb"(?:AssertionError: [a-z ]+|[\w.]+(?:Exception|Error)|ServiceIdleTest.java:\d+)",result.stderr)
+                print("Idle probe failed", result.returncode, reasons[-12:], flush=True)
+                raise RuntimeError("Idle probe", result.returncode)
+            print("OK store timeout" if store=="1" else "OK idle, restart, idle ms "+str(list(map(int,times))), flush=True)
     blocked = ["PUSH", "DISPATCH", "BLOCKED"] * 3
     allowed = [k for event in ("FCM_NEW", "FCM_CANCEL", "FCM_OTHER") for k in ("PUSH", "DISPATCH", event)]
+    if replay:
+        allowed += ["PUSH", "DISPATCH", "FCM_NEW", "LOGIN", "PUSH", "LOGIN"]
+        allowed += ["PUSH", "DISPATCH", "FCM_NEW"] * 3
     control_cls = "com.macapk.gms.ProbeControl"
     for cls, expected, args in [(probe, ["NO_REGISTRATION"], []), (control_cls, blocked, []),
                                 (control_cls, allowed, [profile]), (control_cls, blocked, [])]:
@@ -146,7 +186,25 @@ class Guard {
         if result.returncode or keys != [k.encode() for k in expected] or (
                 cls != probe and b"PROBE_OK" not in result.stdout):
             raise RuntimeError(cls, result.returncode, keys)
-        print(cls, "OK", expected[2::3] or expected)
+        print(cls, "OK", [k for k in expected if k not in ("PUSH", "DISPATCH")])
         if args:
             store = profile / "appops/app-ops.json"
             store.write_bytes(store.read_bytes().replace(b"fixture", b"modified"))
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--desktop", type=Path, help="Test the runtime from a trusted Desktop EXE")
+    parser.add_argument("--idle", action="store_true", help="check Desktop API token service lifetime and restart")
+    args = parser.parse_args()
+    if args.idle and not args.desktop:
+        parser.error("--idle requires --desktop")
+    with tempfile.TemporaryDirectory(prefix="Проверка приёмника ", dir=BASE) as folder:
+        tmp = Path(folder)
+        if args.desktop:
+            from measure_components import probe as extract
+            extract(args.desktop.resolve(strict=True), experiment=lambda engine: check_runtime(tmp, engine, True, args.idle))
+        else:
+            check_wrapper(tmp)
+            check_runtime(tmp, root / "Win.apk")

@@ -93,7 +93,17 @@ internal sealed class Feedback {
         if(options.Length!=1) throw new Problem("Изменились поля Яндекс Формы. Сообщите менеджеру.");
         return options[0];
     }
-    internal static async Task<long> Send(string kind,string detail,string report,CancellationToken token,HttpMessageHandler handler=null) {
+    internal static string CrashName(DateTime local) {
+        return "Crash-"+local.ToString("ddMMyyyy",System.Globalization.CultureInfo.InvariantCulture);
+    }
+    internal static async Task<long> Send(string kind,string detail,string report,CancellationToken token,HttpMessageHandler handler=null,DateTime? crash=null) {
+        string archive="SmartReserve.zip";
+        if(crash.HasValue) {
+            if(String.IsNullOrEmpty(report)) throw new Problem("Нет журнала для отправки.");
+            kind="Баг";
+            detail=CrashName(crash.Value);
+            archive=detail+".zip";
+        }
         using(var client=new HttpClient(handler??new HttpClientHandler {AllowAutoRedirect=false,UseCookies=false})) {
             client.MaxResponseContentBufferSize=256*1024;
             client.Timeout=TimeSpan.FromSeconds(20);
@@ -111,7 +121,7 @@ internal sealed class Feedback {
                 var zip=new ByteArrayContent(Zip(report));
                 zip.Headers.ContentType=new MediaTypeHeaderValue("application/zip");
                 var body=new MultipartFormDataContent();
-                body.Add(zip,"file","SmartReserve.zip");
+                body.Add(zip,"file",archive);
                 var uploaded=await Request<Upload>(client,"files",body,201,token).ConfigureAwait(false);
                 if(String.IsNullOrWhiteSpace(uploaded.path) || uploaded.path.Length>2048 ||
                     uploaded.path.Any(Char.IsControl) || uploaded.path.Contains("://") ||
@@ -128,12 +138,19 @@ internal sealed class Feedback {
 }
 
 internal sealed partial class ProfilePanel {
+    internal static void OfferCrash(string report,DateTime when,bool previous=false) {
+        var area=Screen.FromPoint(Cursor.Position).WorkingArea;
+        using(var graphics=Graphics.FromHwnd(IntPtr.Zero))
+        using(var dlg=new FeedbackWindow(graphics.DpiX/96f,area,report,when,previous))
+            dlg.ShowDialog();
+    }
     internal void FeedbackDialog() {
         var area=Screen.FromControl(this).WorkingArea;
-        using(var dlg=new FeedbackWindow(scale,area)) dlg.ShowDialog(this);
+        using(var dlg=new FeedbackWindow(scale,area)) dlg.ShowDialog(FindForm());
     }
 
-    sealed class FeedbackWindow : Form {
+    internal sealed class FeedbackWindow : Form {
+        readonly DateTime? crash;
         readonly float zoom;
         readonly Color surface=Color.FromArgb(54,52,49), edge=Color.FromArgb(85,82,76);
         readonly RadioButton bug,idea;
@@ -192,15 +209,19 @@ internal sealed partial class ProfilePanel {
             };
             return Place(button,x,85,224,46,12);
         }
-        internal FeedbackWindow(float scale,Rectangle area) {
-            zoom=Math.Min(scale,Math.Min((area.Width-16)/512f,(area.Height-16)/540f));
+        internal FeedbackWindow(float scale,Rectangle area,string report=null,DateTime? when=null,bool previous=false) {
+            crash=when;
+            snapshot=report;
+            int height=crash.HasValue?310:540;
+            zoom=Math.Min(scale,Math.Min((area.Width-16)/512f,(area.Height-16)/(float)height));
             AutoScaleMode=AutoScaleMode.None;
             FormBorderStyle=FormBorderStyle.None;
             StartPosition=FormStartPosition.Manual;
-            ShowInTaskbar=false;
+            ShowInTaskbar=crash.HasValue;
+            if(crash.HasValue) Icon=Desktop.Branding.App;
             DoubleBuffered=true;
-            Text="Обратная связь"; BackColor=Ink; ForeColor=Light;
-            ClientSize=new Size(Px(512),Px(540));
+            Text=crash.HasValue?"Отчёт о сбое":"Обратная связь"; BackColor=Ink; ForeColor=Light;
+            ClientSize=new Size(Px(512),Px(height));
             Location=new Point(area.Left+(area.Width-Width)/2,area.Top+(area.Height-Height)/2);
             RoundPixels(this,Px(38));
             var title=Place(Caption(Text,23,true,Light),76,18,330,42);
@@ -215,39 +236,45 @@ internal sealed partial class ProfilePanel {
             var close=Place(ActionButton("×",surface,Muted,22),450,21,34,34,17);
             close.AccessibleName="Закрыть";
             close.Click+=delegate { Close(); };
-            bug=Choice("Баг",28,true);
-            idea=Choice("Предложение",260,false);
-            bug.Checked=true;
-            Place(Caption("Описание",16,true,Light),28,149,275,26);
-            count=Place(Caption("0 / 4000",13,false,Muted),318,149,166,26);
-            count.TextAlign=ContentAlignment.MiddleRight;
-            border=Place(new Panel {BackColor=edge},28,182,456,134,13);
-            var box=new Panel {BackColor=Color.FromArgb(32,31,29),Bounds=new Rectangle(Px(1),Px(1),border.Width-2*Px(1),border.Height-2*Px(1))};
-            RoundPixels(box,Px(24)); border.Controls.Add(box);
-            input=new TextBox {Multiline=true,AcceptsReturn=true,WordWrap=true,MaxLength=4000,
-                AccessibleName="Описание обращения",BorderStyle=BorderStyle.None,Font=FontAt(15),
-                BackColor=box.BackColor,ForeColor=Light,Bounds=new Rectangle(Px(14),Px(12),Px(425),Px(108))};
-            prompt=Caption("",15,false,Color.FromArgb(166,161,152));
-            prompt.BackColor=input.BackColor; prompt.Cursor=Cursors.IBeam;
-            prompt.Size=new Size(Px(414),Px(52));
-            prompt.TextAlign=ContentAlignment.TopLeft;
-            prompt.Click+=delegate {input.Focus();};
-            box.Controls.Add(input);
-            box.Controls.Add(prompt); prompt.Location=new Point(Px(16),Px(12)); prompt.BringToFront();
-            input.Enter+=delegate {border.BackColor=Gold;};
-            input.Leave+=delegate {border.BackColor=edge;};
-            input.TextChanged+=delegate {
-                if(note!=null && pending==null) {note.Text=Advice; note.ForeColor=Muted;}
-                prompt.Visible=input.TextLength==0;
-                count.Text=input.TextLength+" / "+input.MaxLength;
-                count.ForeColor=input.TextLength==input.MaxLength?Gold:Muted;
-            };
-            idea.CheckedChanged+=delegate {UpdatePrompt();};
-            UpdatePrompt();
-            var card=Place(new Panel {BackColor=surface},28,332,456,74,13);
-            var archive=Caption("Журнал диагностики",15,true,Light);
+            if(crash.HasValue) {
+                Place(Caption(previous?"В прошлый раз SR Desktop закрылся неожиданно.":"Приложение неожиданно закрылось.",17,true,Light),28,72,456,30);
+                note=Place(Caption("Отправить отчёт разработчику?",17,false,Light),28,102,456,28);
+            } else {
+                bug=Choice("Баг",28,true);
+                idea=Choice("Предложение",260,false);
+                bug.Checked=true;
+                Place(Caption("Описание",16,true,Light),28,149,275,26);
+                count=Place(Caption("0 / 4000",13,false,Muted),318,149,166,26);
+                count.TextAlign=ContentAlignment.MiddleRight;
+                border=Place(new Panel {BackColor=edge},28,182,456,134,13);
+                var box=new Panel {BackColor=Color.FromArgb(32,31,29),Bounds=new Rectangle(Px(1),Px(1),border.Width-2*Px(1),border.Height-2*Px(1))};
+                RoundPixels(box,Px(24)); border.Controls.Add(box);
+                input=new TextBox {Multiline=true,AcceptsReturn=true,WordWrap=true,MaxLength=4000,
+                    AccessibleName="Описание обращения",BorderStyle=BorderStyle.None,Font=FontAt(15),
+                    BackColor=box.BackColor,ForeColor=Light,Bounds=new Rectangle(Px(14),Px(12),Px(425),Px(108))};
+                prompt=Caption("",15,false,Color.FromArgb(166,161,152));
+                prompt.BackColor=input.BackColor; prompt.Cursor=Cursors.IBeam;
+                prompt.Size=new Size(Px(414),Px(52));
+                prompt.TextAlign=ContentAlignment.TopLeft;
+                prompt.Click+=delegate {input.Focus();};
+                box.Controls.Add(input);
+                box.Controls.Add(prompt); prompt.Location=new Point(Px(16),Px(12)); prompt.BringToFront();
+                input.Enter+=delegate {border.BackColor=Gold;};
+                input.Leave+=delegate {border.BackColor=edge;};
+                input.TextChanged+=delegate {
+                    if(note!=null && pending==null) {note.Text=Advice; note.ForeColor=Muted;}
+                    prompt.Visible=input.TextLength==0;
+                    count.Text=input.TextLength+" / "+input.MaxLength;
+                    count.ForeColor=input.TextLength==input.MaxLength?Gold:Muted;
+                };
+                idea.CheckedChanged+=delegate {UpdatePrompt();};
+                UpdatePrompt();
+            }
+            int top=crash.HasValue?144:332;
+            var card=Place(new Panel {BackColor=surface},28,top,456,74,13);
+            var archive=Caption(crash.HasValue?Feedback.CrashName(crash.Value)+".zip":"Журнал диагностики",15,true,Light);
             archive.SetBounds(Px(66),Px(12),Px(223),Px(24));
-            var info=Caption("Параметры ПК, события и ошибки",13,false,Muted);
+            var info=Caption(crash.HasValue?"Журнал и характеристики ПК":"Параметры ПК, события и ошибки",13,false,Muted);
             info.SetBounds(Px(66),Px(36),Px(253),Px(24));
             var zip=Caption("ZIP",13,true,Gold);
             zip.TextAlign=ContentAlignment.MiddleCenter; zip.BackColor=Color.FromArgb(79,68,39);
@@ -256,13 +283,14 @@ internal sealed partial class ProfilePanel {
             preview.SetBounds(Px(331),Px(19),Px(111),Px(36)); RoundPixels(preview,Px(18));
             preview.Click+=ShowPreview;
             card.Controls.AddRange(new Control[]{archive,info,zip,preview});
-            note=Place(Caption(Advice,13,false,Muted),28,410,456,50);
-            cancel=Place(ActionButton("Отмена",surface,Light,15),28,465,142,48,13);
-            send=Place(ActionButton("Отправить с журналом",Gold,Ink,16),182,465,302,48,13);
+            if(!crash.HasValue) note=Place(Caption(Advice,13,false,Muted),28,top+78,456,50);
+            cancel=Place(ActionButton(crash.HasValue?"Не отправлять":"Отмена",surface,Light,15),28,height-75,142,48,13);
+            send=Place(ActionButton(crash.HasValue?"Отправить отчёт":"Отправить с журналом",Gold,Ink,16),182,height-75,302,48,13);
             send.Click+=Submit;
             cancel.Click+=delegate { Close(); };
             CancelButton=cancel;
-            Shown+=delegate { input.Focus(); };
+            if(crash.HasValue) ActiveControl=cancel;
+            else Shown+=delegate {input.Focus();};
         }
         void UpdatePrompt() {
             prompt.Text=bug.Checked?"Что произошло? Опишите, что вы делали и какого результата ожидали.":"Что вы хотите изменить и как это поможет в работе?";
@@ -271,6 +299,10 @@ internal sealed partial class ProfilePanel {
             base.OnPaint(e);
             var g=e.Graphics;
             g.SmoothingMode=SmoothingMode.AntiAlias;
+            if(crash.HasValue) {
+                g.DrawIcon(Icon,new Rectangle(Px(28),Px(21),Px(36),Px(36)));
+                return;
+            }
             g.ScaleTransform(zoom,zoom);
             using(var fill=new SolidBrush(Gold)) g.FillEllipse(fill,28,21,36,36);
             using(var p=new Pen(Ink,1.8f){LineJoin=LineJoin.Round}) {
@@ -280,7 +312,7 @@ internal sealed partial class ProfilePanel {
             }
         }
         void ShowPreview(object sender,EventArgs e) {
-            snapshot=DesktopLog.Report();
+            if(!crash.HasValue) snapshot=DesktopLog.Report();
             using(var view=new Form {Text="Журнал для отправки",StartPosition=FormStartPosition.CenterParent,
                 ClientSize=new Size(Px(510),Px(390)),ShowInTaskbar=false}) {
                 view.Controls.Add(new TextBox {Text=snapshot,ReadOnly=true,Multiline=true,WordWrap=false,
@@ -294,27 +326,32 @@ internal sealed partial class ProfilePanel {
         }
         async void Submit(object sender,EventArgs args) {
             if(pending!=null) return;
-            string detail=input.Text.Trim();
+            string detail=crash.HasValue?Feedback.CrashName(crash.Value):input.Text.Trim();
             note.ForeColor=Gold;
             if(detail.Length==0) {input.Focus(); note.Text="Заполните описание обращения."; return;}
-            string kind=bug.Checked?"Баг":"Предложение",report=snapshot??DesktopLog.Report();
+            string kind=(crash.HasValue || bug.Checked)?"Баг":"Предложение",report=snapshot??DesktopLog.Report();
             pending=new CancellationTokenSource(TimeSpan.FromSeconds(45));
             var token=pending.Token;
-            send.Enabled=bug.Enabled=idea.Enabled=input.Enabled=preview.Enabled=false;
+            send.Enabled=preview.Enabled=false;
+            if(!crash.HasValue) bug.Enabled=idea.Enabled=input.Enabled=false;
             cancel.Text="Прервать"; send.Text="Отправляем…";
-            note.Text="Передаём обращение и ZIP в Яндекс Формы…";
+            note.Text="";
             long id=0;
             try {
-                id=await Task.Run(()=>Feedback.Send(kind,detail,report,token));
-            } catch(Feedback.Problem ex) { note.Text=ex.Message; }
-              catch(OperationCanceledException) { note.Text="Отправка прервана. Перед повтором уточните, дошло ли обращение."; }
+                id=await Task.Run(()=>Feedback.Send(kind,detail,report,token,crash:crash));
+            } catch(Feedback.Problem ex) { note.Text=crash.HasValue?"Не удалось подтвердить отправку отчёта.":ex.Message; }
+              catch(OperationCanceledException) { note.Text=crash.HasValue?"Отправка прервана.":"Отправка прервана. Перед повтором уточните, дошло ли обращение."; }
               catch(Exception ex) {
                 DesktopLog.Event("feedback failed hr="+ex.HResult);
-                note.Text="Не удалось подтвердить отправку. Проверьте интернет и уточните, дошло ли обращение.";
+                note.Text=crash.HasValue?"Не удалось подтвердить отправку отчёта.":"Не удалось подтвердить отправку. Проверьте интернет и уточните, дошло ли обращение.";
             } finally {
                 pending.Dispose(); pending=null;
-                send.Enabled=bug.Enabled=idea.Enabled=input.Enabled=preview.Enabled=true;
-                cancel.Text="Отмена"; send.Text="Отправить с журналом";
+                if(!IsDisposed) {
+                    send.Enabled=preview.Enabled=true;
+                    if(!crash.HasValue) bug.Enabled=idea.Enabled=input.Enabled=true;
+                    cancel.Text=crash.HasValue?"Закрыть":"Отмена";
+                    send.Text=crash.HasValue?"Отправить ещё раз":"Отправить с журналом";
+                }
             }
             if(id>0) {
                 MessageBox.Show(this,"Спасибо! Обращение № "+id+" отправлено.",Text,MessageBoxButtons.OK,MessageBoxIcon.Information);

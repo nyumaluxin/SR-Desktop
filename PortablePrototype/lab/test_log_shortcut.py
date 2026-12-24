@@ -26,7 +26,7 @@ class ShortcutTest {
     [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder name,int size);
     [STAThread] static int Main(string[] args) {
-        var type=Assembly.LoadFile(args[0]).GetType("DesktopLog");
+        var type=TestPackage.Open(args[0]).GetType("DesktopLog");
         const BindingFlags flags=BindingFlags.NonPublic|BindingFlags.Static;
         Application.EnableVisualStyles();
         using(var form=new Form {Text="SmartReserve test", Width=300,Height=100})
@@ -95,7 +95,8 @@ with tempfile.TemporaryDirectory(prefix="Проверка журнала ", dir=
     src.write_text(source,encoding="utf-8-sig")
     csc = Path(os.environ["SystemRoot"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     wpf=csc.parent/"WPF"
-    subprocess.run([csc,"/nologo","/platform:x64",*["/r:"+str(wpf/(lib+".dll")) for lib in ("UIAutomationClient","UIAutomationTypes","WindowsBase")],src],cwd=tmp,check=True,timeout=30)
+    subprocess.run([csc,"/nologo","/platform:x64",*["/r:"+str(wpf/(lib+".dll")) for lib in ("UIAutomationClient","UIAutomationTypes","WindowsBase")],src,Path(__file__).resolve().with_name("TestPackage.cs")],cwd=tmp,check=True,timeout=30)
     build="SR-Desktop" if "--feedback" in sys.argv else "DesktopProfilesLogs"
-    subprocess.run([tmp/"ShortcutTest.exe",BASE/build/"SmartReserve.exe"],
+    exe = Path(sys.argv[2]).resolve(strict=True) if sys.argv[1:2]==["--exe"] else BASE/build/"SmartReserve.exe"
+    subprocess.run([tmp/"ShortcutTest.exe",exe],
                    cwd=tmp,check=True,timeout=15)

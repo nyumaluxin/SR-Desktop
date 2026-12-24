@@ -41,7 +41,8 @@ public class ModelProbe {
         cp = os.pathsep.join([".", "*" if runtime is None else str(runtime/"lib/*")])
         subprocess.run([jdk/"javac.exe","-proc:none","-cp",cp,src],cwd=tmp,env=env,check=True,timeout=45)
         fingerprints=set()
-        for selected,expected in [(None,"Mac"), ("Windows","Windows"), ("unknown","Mac")]:
+        for selected,expected in [(None,"Mac"), ("Windows","Windows"), ("Tablet Hall 2","Tablet Hall 2"),
+                                  ("X"*40,"X"*40), ("X"*41,"Mac"), ("Bad\tValue","Mac")]:
             settings=env.copy()
             if selected:
                 settings["SR_DESKTOP_MODEL"]=selected

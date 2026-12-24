@@ -83,10 +83,21 @@ def modify(cls, s):
 def probe_mcs(s):
     # Only the receiver process has no current Application. Keep Boot's path intact.
     s = edit(s, 'String self = null;', '''String self = PushProbe.active() ? PushProbe.PACKAGE : null;''')
+    # handleData runs on one MCS reader. Keep only transport IDs in that client's
+    # memory across reconnects. An absent ID never suppresses a notification.
+    s = edit(s, 'private McsClient() {}', '''
+    private final java.util.LinkedHashSet<String> receiverDeliveries = new java.util.LinkedHashSet<>();
+    private McsClient() {}''')
     s = edit(s, 'if (persistentId != null) queueAck(persistentId);',
              '''if (persistentId != null) queueAck(persistentId);
             if (PushProbe.active()) {
+                boolean track = persistentId != null && !persistentId.isEmpty() && persistentId.length() <= 256;
+                if (track && receiverDeliveries.contains(persistentId)) return;
                 sDispatcher.deliver(category, extras);
+                if (track) {
+                    receiverDeliveries.add(persistentId);
+                    if (receiverDeliveries.size() > 256) receiverDeliveries.removeFirst();
+                }
                 return;
             }''')
     s = edit(s, 'long androidId = CheckinClient.ensureAndroidId();\n        long securityToken',
@@ -95,7 +106,103 @@ def probe_mcs(s):
     return s
 
 
-def compile_classes(tmp, release, *, desktop=False, probe=False):
+def store_sources(tmp, java):
+    """Patch the pinned runtime sources only in the private desktop build tree."""
+    sources = [LAB / "StoreCardProof.java", LAB / "StoreShare.java", LAB / "StoreUi.java"]
+
+    def write(path, code):
+        target = tmp / path.name
+        target.write_text(code, "utf8")
+        sources.append(target)
+
+    path = java / LOADER / "HostAccessibility.java"
+    code = edit(path.read_text("utf8"), "    private HostAccessibility() {}", """
+    static native boolean storeStep(int before, int after, long node);
+    private HostAccessibility() {}""")
+    code = edit(code, "            boolean done = false;", """            if (StoreUi.enabled) {
+                StoreUi.perform(nodeId, action);
+                requestSnapshot();
+                return;
+            }
+            boolean done = false;""")
+    code = edit(code, "        String snapshot;","""        if (StoreUi.enabled) {
+            String current = StoreUi.snapshot();
+            if (current != null && !sink.publish(current)) {
+                StoreUi.fail(11);
+                setActive(false);
+            }
+            return;
+        }
+        String snapshot;""")
+    write(path, code)
+    path = java / LOADER / "ActivityHost.java"
+    entry = "static void macapkDeliverCrossApp(Intent intent, String sender) {"
+    write(path, edit(path.read_text("utf8"), entry, entry + """
+        if (StoreUi.enabled) StoreUi.navigation.incrementAndGet();"""))
+
+    path = java / "android/text/style/ClickableSpan.java"
+    write(path, edit(path.read_text("utf8"), "    public abstract void onClick", """
+    private static final java.util.concurrent.atomic.AtomicInteger nextId = new java.util.concurrent.atomic.AtomicInteger();
+    private final int spanId = nextId.getAndIncrement();
+    public int getId() { return spanId; }
+    public abstract void onClick"""))
+
+    path = java / "android/os/Message.java"
+    code = edit(path.read_text("utf8"), "    public int what;", """    com.macapk.loader.StoreShare storeShare;
+    public int what;""")
+    write(path, edit(code, "void recycleUnchecked() {", """void recycleUnchecked() {
+        storeShare = null;"""))
+
+    path = java / "android/os/MessageQueue.java"
+    write(path, edit(path.read_text("utf8"), "            msg.markInUse();\n            msg.when = when;", """
+            msg.storeShare = com.macapk.loader.StoreShare.capture();
+            msg.markInUse();
+            msg.when = when;"""))
+
+    path = java / "android/os/Handler.java"
+    write(path, edit(path.read_text("utf8"), "    public void dispatchMessage(Message msg) {", """
+    public void dispatchMessage(Message msg) {
+        var previous = com.macapk.loader.StoreShare.capture();
+        if (previous == msg.storeShare) {
+            dispatchOriginal(msg);
+            return;
+        }
+        com.macapk.loader.StoreShare.restore(msg.storeShare);
+        try { dispatchOriginal(msg); }
+        finally { com.macapk.loader.StoreShare.restore(previous); }
+    }
+
+    private void dispatchOriginal(Message msg) {"""))
+
+    path = java / "android/content/ClipboardManager.java"
+    code = path.read_text("utf8")
+    for method in ("setPrimaryClip(ClipData clip)", "clearPrimaryClip()"):
+        header = "public void " + method + " {"
+        code = edit(code, header, header + "\n        if (com.macapk.loader.StoreShare.localClipboard()) return;")
+    write(path, code)
+
+    path = BASE / "source/windows/java/aosp_app/com/winapk/aospapp/ActivityTaskService.java"
+    code = edit(path.read_text("utf8"), "    private final AospApp app;", """
+    private final AospApp app;
+
+    public static void checkStoreShare() {
+        Intent test = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "local-test");
+        new ActivityTaskService(null).startActivity(null, "ru.vk.store", null,
+                Intent.createChooser(test, null), null, null, null, -1, 0, null, null);
+    }""")
+    header = "        if (android.content.pm.PackageManager.ACTION_REQUEST_PERMISSIONS"
+    code = edit(code, header, """        if (com.macapk.loader.StoreShare.intercept(callingPackage, intent)) return 0;
+""" + header)
+    # Hidden API constants inlined in the original aosp-app.jar (javap -c).
+    code = code.replace("ActivityManager.START_SUCCESS", "0").replace("ActivityManager.START_INTENT_NOT_RESOLVED", "-91")
+    for field in ("ACTION_REQUEST_PERMISSIONS", "EXTRA_REQUEST_PERMISSIONS_NAMES", "EXTRA_REQUEST_PERMISSIONS_RESULTS"):
+        prefix, suffix = field.split("_", 1)
+        code = code.replace("android.content.pm.PackageManager." + field, f'"android.content.pm.{prefix.lower()}.{suffix}"')
+    write(path, code)
+    return sources
+
+
+def compile_classes(tmp, release, *, desktop=False, probe=False, store_ui=True, desktop_api=False):
     java = BASE / "source/runtime/java"
     out = tmp / "classes"
     out.mkdir()
@@ -105,6 +212,12 @@ def compile_classes(tmp, release, *, desktop=False, probe=False):
         for name in ("GmsTokenService.java", "GmsTokens.java"):
             source = (java / "com/macapk/gms" / name).read_text("utf8")
             if name == "GmsTokenService.java":
+                if desktop_api:
+                    # A service per restaurant is expensive after a switch. Keep
+                    # Win.apk's in-flight guard and on-demand restart unchanged.
+                    source = edit(source, "static final long IDLE_MS = 5 * 60_000L;",
+                                  'static final long IDLE_MS = "1".equals(System.getenv("WINAPK_SR_STORE"))'
+                                  ' ? 5 * 60_000L : 60_000L;')
                 source = edit(source, 'public static final String NAME = "winapk.gms.tokens";', '''
     public static final String NAME = profileService();
     private static String profileService() {
@@ -126,10 +239,18 @@ def compile_classes(tmp, release, *, desktop=False, probe=False):
 
     public static Boolean holds(String perm) {'''), "utf8")
         src.extend([access, LAB / "PushProbe.java"])
+    if desktop and probe and store_ui:
+        src.extend(store_sources(tmp, java))
+    if desktop_api:
+        tasks = BASE / "source/windows/java/aosp_app/com/winapk/aospapp/Tasks.java"
+        code = edit(tasks.read_text("utf8"), "final IBinder token = new Binder();", "final IBinder token;")
+        code = edit(code, "this.info = info;", "this.info = info;\n            this.token = PassportActivityToken.create(info);")
+        (tmp / tasks.name).write_text(code, "utf8")
+        src.extend([tmp / tasks.name, LAB / "PassportActivityToken.java"])
     if desktop:
         build = (java / "android/os/Build.java").read_text("utf8")
-        build = edit(build, 'String m = null;', '''String m = "Windows".equals(System.getenv("SR_DESKTOP_MODEL"))
-                ? "Windows" : null;''')
+        # Build.macapkHostModel already enforces printable ASCII and a 40-character limit.
+        build = edit(build, 'String m = null;', 'String m = System.getenv("SR_DESKTOP_MODEL");')
         path = tmp / "Build.java"
         path.write_text(build, "utf8")
         src.append(path)
@@ -150,9 +271,10 @@ def compile_classes(tmp, release, *, desktop=False, probe=False):
     return out
 
 
-def replace_classes(data, out, framework):
+def replace_classes(data, out, framework, *, aosp=False):
     classes = {p.relative_to(out).as_posix(): p for p in out.rglob("*.class")
-               if p.relative_to(out).as_posix().startswith("android/") == framework}
+               if p.relative_to(out).as_posix().startswith("android/") == framework
+               and p.relative_to(out).as_posix().startswith("com/winapk/aospapp/") == aosp}
     result = io.BytesIO()
     with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(result, "w") as dst:
         if any(n.endswith((".RSA", ".SF", ".DSA")) for n in src.namelist()):
@@ -161,7 +283,10 @@ def replace_classes(data, out, framework):
             repl = classes.pop(item.filename, None)
             dst.writestr(item, repl.read_bytes() if repl else src.read(item))
         for name, file in classes.items():
-            if name not in ("PushControl.class", "com/macapk/gms/PushProbe.class"):
+            if name not in ("PushControl.class", "com/macapk/gms/PushProbe.class",
+                            "com/winapk/aospapp/PassportActivityToken.class",
+                            LOADER + "StoreCardProof.class", LOADER + "StoreCardProof$State.class",
+                            LOADER + "StoreShare.class", LOADER + "StoreUi.class", LOADER + "QueueStop.class"):
                 raise ValueError(name)
             dst.writestr(name, file.read_bytes())
     return result.getvalue()

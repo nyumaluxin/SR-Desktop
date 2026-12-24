@@ -11,7 +11,67 @@ internal static class Trial110 {
     const string Title = "SR Desktop · Тест";
 #if SR_DESKTOP
     internal static readonly string BaseHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+#if SR_API || SR_SHARED_STORE
+                                               "SmartReserveLab", ApiFolder());
+    // Check before logging, crash recovery or ProfileBook writes anything.
+    internal static void RequireLayout(string home) {
+        string parent=Path.GetDirectoryName(home);
+        Safe(Path.GetDirectoryName(parent));
+        Safe(Directory.CreateDirectory(parent).FullName);
+        Safe(Directory.CreateDirectory(home).FullName);
+        var marker=Path.Combine(home,"layout.v1");
+#if SR_SHARED_STORE
+        const string format="shared-store-v1";
+#elif SR_API_VM216
+        const string format="shared-api-v1-vm216";
+#else
+        const string format="shared-api-v1";
+#endif
+        if(File.Exists(marker)) {
+            if(new FileInfo(Safe(marker)).Length==format.Length && File.ReadAllText(marker)==format) return;
+            throw new InvalidDataException("Другой формат профилей. Запустите прежнюю версию SR Desktop.");
+        }
+        if(Directory.EnumerateFileSystemEntries(home).Any()) {
+            string kind=File.Exists(Path.Combine(home,"code.v1"))?"с общей установкой":"с отдельными установками или неизвестного формата";
+            throw new InvalidDataException("Найдены данные "+kind+". Запустите прежнюю версию SR Desktop. Данные сохранены.");
+        }
+        using(var output=new FileStream(marker,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+            byte[] data=System.Text.Encoding.ASCII.GetBytes(format);
+            output.Write(data,0,data.Length);
+            output.Flush(true);
+        }
+    }
+    internal static string ApiSlot(string home,string id) {
+        using(var sha=SHA256.Create()) {
+            byte[] key=System.Text.Encoding.UTF8.GetBytes(Path.GetFileName(home)+"|"+id);
+            return "desktop-"+BitConverter.ToString(sha.ComputeHash(key),0,16).Replace("-","").ToLowerInvariant();
+        }
+    }
+    static string ApiFolder() {
+#if SR_SHARED_STORE
+        string id=Environment.GetEnvironmentVariable("SR_STORE_TEST_ID");
+        const string folder="SharedStore";
+#else
+        string id=Environment.GetEnvironmentVariable("SR_API_TEST_ID");
+#if SR_API_VM216
+        const string folder="VMShared216";
+#else
+        const string folder="DesktopApi";
+#endif
+#endif
+        if(String.IsNullOrEmpty(id)) return folder;
+        if(!System.Text.RegularExpressions.Regex.IsMatch(id,@"\A[a-f0-9]{8}\z")) throw new InvalidDataException();
+        return folder+"-"+id;
+    }
+#elif SR_VM_216
+                                               "SmartReserveLab", "VM216Test");
+#elif SR_LOCAL_216
+                                               "SmartReserveLab", "PilotUpdate216");
+#elif SR_PILOT
+                                               "SmartReserveLab", "PilotRestaurants");
+#else
                                                "SmartReserveLab", "Desktop");
+#endif
     internal static readonly string Root = Path.Combine(BaseHome,"runtime-"+RuntimeId());
 #if SR_PROFILES
     internal static string Selected = "main";
@@ -64,18 +124,41 @@ internal static class Trial110 {
         }
     }
 
+#if SR_LOCAL_216 || SR_API
+    internal const string Local216Hash="7D606DEF2DD2BAA6AA47D7DC1BB8FC010244125CC4037D5B386BF435AB6BE43B";
+#endif
     internal static string Installed(string profile) {
         var record = Path.Combine(profile, "installer-of-record.properties");
         if (!File.Exists(record)) return null;
         if (new FileInfo(Safe(record)).Length > 65536) throw new InvalidDataException("Слишком большой список установок.");
-        if (!File.ReadLines(record).Contains(Package + "=ru.vk.store")) return null;
+        var entries=File.ReadLines(record).Where(x=>x.StartsWith(Package+"=",StringComparison.Ordinal)).Take(2).ToArray();
+        bool fromStore=entries.Length==1 && entries[0]==Package+"=ru.vk.store";
+#if SR_API
+        if(profile!=SharedProbe.Store || (!fromStore && entries.Length!=0)) return null;
+        string origin=File.ReadAllText(record);
+        if(!fromStore && origin!=RuStoreApi.Origin && origin!=RuStoreApi.Fixture) return null;
+#elif SR_LOCAL_216
+        // Lab only. No installer attribution for the pinned local starting version.
+        if(!fromStore && (profile!=SharedProbe.Store || entries.Length!=0 ||
+           File.ReadAllText(record)!="# Local test 2.16.2\n")) return null;
+#else
+        if(!fromStore) return null;
+#endif
         var library = Safe(Path.Combine(profile, "library"));
         var matches = Directory.EnumerateFiles(library, "*.package")
             .Where(f => new FileInfo(Safe(f)).Length <= 4096 && File.ReadLines(f).FirstOrDefault() == Package)
             .SelectMany(f => new[]{".apk", ".apks", ".apkm", ".xapk"}.Select(ext => Path.ChangeExtension(f, ext)))
             .Where(File.Exists).Take(2).ToArray();
         if (matches.Length != 1) throw new InvalidDataException("Проверьте установку СмартРезерва через RuStore.");
-        return Safe(matches[0]);
+        if(new FileInfo(Safe(matches[0])).Length==0) throw new InvalidDataException("Файл приложения пуст.");
+#if SR_API
+        if((!fromStore && matches[0]!=Path.Combine(library,Package+".apk")) ||
+           (origin==RuStoreApi.Fixture && Hash(matches[0])!=Local216Hash)) return null;
+#elif SR_LOCAL_216
+        if(!fromStore && (matches[0]!=Path.Combine(library,Package+".apk") ||
+            Hash(matches[0])!=Local216Hash)) return null;
+#endif
+        return matches[0];
     }
 
     internal static void PrepareProfile() {
@@ -86,6 +169,17 @@ internal static class Trial110 {
         }
     }
 
+#if (SR_API && !SR_API_VM216) || SR_SHARED_STORE
+    // Win.apk keys its framework archive by class path, JRE and JVM options.
+    // Foreground windows share this cache, as does the API installer when present.
+    internal static void ConfigureFramework(ProcessStartInfo start) {
+        var cache=Path.Combine(Safe(BaseHome),"cds-"+Path.GetFileName(Root));
+        Safe(Directory.CreateDirectory(cache).FullName);
+        foreach(var entry in Directory.EnumerateFileSystemEntries(cache)) Safe(entry);
+        start.EnvironmentVariables["WINAPK_CDS_DIR"]=cache;
+        start.EnvironmentVariables["MACAPK_JVM_OPTS"]="-Xms32m -XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=40";
+    }
+#endif
     internal static ProcessStartInfo Launch(string app) {
 #if SR_PROFILES
         return StartFor(Selected,app);
@@ -113,7 +207,15 @@ internal static class Trial110 {
             env["MACAPK_USER_FOLDERS"] = "0";
             env["MACAPK_BROKER"] = "0";
 #if SR_PROFILES
+#if SR_API || SR_SHARED_STORE
+            // An idle GMS service may outlive the window. Never reuse Pilot's main slot.
+            env["SR_PROBE_PROFILE"]=ApiSlot(BaseHome,id);
+#else
             env["SR_PROBE_PROFILE"]="desktop-"+id;
+#if SR_PILOT
+            if(id=="main") env["SR_PROBE_PROFILE"]="desktop-0ab998f611be438580bb3dc091aad825";
+#endif
+#endif
 #endif
 #if SR_PROBE
             env["SR_PROBE_PROFILE"] = Slot ?? "A";
@@ -122,6 +224,11 @@ internal static class Trial110 {
 #if SR_DESKTOP || SR_PROBE
             env.Remove("SR_DESKTOP_MODEL");
             env.Remove("SR_DESKTOP_INSTALL");
+            env.Remove("SR_STORE_UPDATE_CODE");
+            env.Remove("SR_STORE_DISCOVER");
+            env.Remove("SR_STORE_OPERATION");
+            env.Remove("SR_STORE_PROFILE");
+            env.Remove("SR_STORE_UIA");
             env.Remove("SR_DESKTOP_WINDOW");
             if (app != null) {
                 env["WINAPK_PHONE_SIZE"] = "1280x800";

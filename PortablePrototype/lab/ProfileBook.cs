@@ -13,6 +13,8 @@ using R = Trial110;
 internal sealed class Restaurant {
     internal readonly string Id;
     internal string Name;
+    internal const string DefaultModel="Windows";
+    internal string Model=DefaultModel;
     internal int Bookings;
     internal Restaurant(string id,string name) { Id=id; Name=name; }
 }
@@ -26,11 +28,42 @@ internal sealed class ProfileBook {
     internal readonly List<Restaurant> Items=new List<Restaurant>();
     internal string Current="main";
     internal bool Folded;
-    readonly string root, file, preferences;
+    readonly string root, file, preferences, models;
+    string savedModels="";
     internal bool WindowsAlerts {get;private set;}
     internal bool Monitor {get;private set;}
-    internal void Configure(bool alerts,bool monitor) {
-        Write(preferences,Utf8.GetBytes((alerts?"1":"0")+(monitor?"1":"0")));
+    internal readonly ulong RamMiB;
+    internal readonly int Threads;
+    internal static bool RecommendMonitoring(ulong mib,int threads) {
+        return mib>=8192 && threads>=4;
+    }
+    internal string Hardware {
+        get {return (RamMiB==0?"Объём ОЗУ неизвестен":(RamMiB/1024.0).ToString("0.#")+" ГБ ОЗУ")+
+            "  ·  Логических процессоров: "+Threads;}
+    }
+    internal int Volume {get;private set;}
+    internal int LimitGB {get;private set;}
+    internal static readonly int[] Limits={0,2,3,4,6,8,12,16};
+    internal bool DisableForLowMemory() {
+        // Stop monitoring for this run even if the settings file is locked.
+        try {
+            Configure(WindowsAlerts,false,LimitGB,Volume);
+            return true;
+        } catch(Exception ex) {
+            if(!(ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)) throw;
+            Monitor=false;
+            foreach(var item in Items) item.Bookings=0;
+            DesktopLog.Fault("memory settings",ex);
+            return false;
+        }
+    }
+    internal void Configure(bool alerts,bool monitor,int limit,int volume) {
+        if(volume<0 || volume>100 || !Limits.Contains(limit)) throw BadSettings();
+        string data=String.Format(System.Globalization.CultureInfo.InvariantCulture,"{0}{1}:{2}:{3}",
+            alerts?1:0,monitor?1:0,limit,volume);
+        Write(preferences,Utf8.GetBytes(data));
+        Volume=volume;
+        LimitGB=limit;
         WindowsAlerts=alerts; Monitor=monitor;
         if(!Monitor) foreach(var item in Items) item.Bookings=0;
     }
@@ -41,18 +74,30 @@ internal sealed class ProfileBook {
         if(!IdPattern.IsMatch(id)) throw new InvalidDataException("Неверный код профиля.");
         return id=="main"?root:Path.Combine(root,"p-"+id);
     }
-    internal ProfileBook(string dir) {
+    internal ProfileBook(string dir):this(dir,DesktopLog.InstalledMiB(),Environment.ProcessorCount) {}
+    internal ProfileBook(string dir,ulong ram,int threads) {
+        RamMiB=ram; Threads=threads;
         root=Path.GetFullPath(dir);
         R.Safe(Path.GetDirectoryName(root));
         Directory.CreateDirectory(root);
         file=Path.Combine(R.Safe(root),"restaurants.v1");
-        preferences=Path.Combine(root,"notifications.v1");
-        Monitor=true;
-        if(File.Exists(preferences)) {
-            if(new FileInfo(R.Safe(preferences)).Length!=2) throw BadSettings();
-            string data=File.ReadAllText(preferences,Utf8);
-            if(!Regex.IsMatch(data,@"\A[01]{2}\z")) throw BadSettings();
+        models=Path.Combine(root,"models.v1");
+        preferences=Path.Combine(root,"settings.v2");
+        Volume=100;
+        Monitor=RecommendMonitoring(ram,threads);
+        bool current=File.Exists(preferences);
+        string source=current?preferences:Path.Combine(root,"notifications.v1");
+        if(File.Exists(source)) {
+            if(new FileInfo(R.Safe(source)).Length>9) throw BadSettings();
+            string data=File.ReadAllText(source,Utf8);
+            if(!Regex.IsMatch(data,current?@"\A[01]{2}:[0-9]{1,2}:[0-9]{1,3}\z":@"\A[01]{2}\z")) throw BadSettings();
             WindowsAlerts=data[0]=='1'; Monitor=data[1]=='1';
+            if(current) {
+                var parts=data.Split(':');
+                Volume=int.Parse(parts[2],System.Globalization.CultureInfo.InvariantCulture);
+                LimitGB=int.Parse(parts[1],System.Globalization.CultureInfo.InvariantCulture);
+                if(Volume>100 || !Limits.Contains(LimitGB)) throw BadSettings();
+            }
         }
         if(!File.Exists(file)) {
             Items.Add(new Restaurant("main","Основной профиль"));
@@ -68,8 +113,20 @@ internal sealed class ProfileBook {
             Items.Add(new Restaurant(f[0],ValidName(f[1],null)));
         }
         if(!Items.Any(x=>x.Id==Current)) throw Bad();
+        // Keep restaurants.v1 readable by previous portable builds.
+        if(File.Exists(models)) {
+            if(new FileInfo(R.Safe(models)).Length>196608) throw Bad();
+            savedModels=File.ReadAllText(models,Utf8);
+            var seen=new HashSet<string>();
+            foreach(var row in savedModels.Split(new[]{'\n'},StringSplitOptions.RemoveEmptyEntries)) {
+                var parts=row.Split('\t');
+                if(parts.Length!=2 || !IdPattern.IsMatch(parts[0]) || !seen.Add(parts[0])) throw Bad();
+                var item=Items.Find(x=>x.Id==parts[0]);
+                if(item!=null) item.Model=ValidModel(parts[1]);
+            }
+        }
     }
-    static InvalidDataException BadSettings() { return new InvalidDataException("Не удалось прочитать настройки уведомлений. Проверьте файл notifications.v1."); }
+    static InvalidDataException BadSettings() { return new InvalidDataException("Не удалось прочитать настройки. Проверьте settings.v2 или notifications.v1."); }
     static InvalidDataException Bad() { return new InvalidDataException("Повреждён список профилей. Данные сохранены. Обратитесь в поддержку."); }
     string ValidName(string raw,Restaurant except) {
         string name=(raw??"").Trim().Normalize();
@@ -79,11 +136,25 @@ internal sealed class ProfileBook {
             throw new InvalidDataException("Такое название уже есть. Выберите другое.");
         return name;
     }
+    internal static string ValidModel(string raw) {
+        string model=(raw??"").Trim(' ');
+        if(model.Length==0) return Restaurant.DefaultModel;
+        if(model.Length>40 || model.Any(c=>c<' ' || c>'~'))
+            throw new InvalidDataException("Введите модель латиницей. Можно использовать цифры, пробелы и знаки.");
+        return model;
+    }
     void Save() {
         var lines=new[]{Current,Folded?"1":"0"}.Concat(Items.Select(x=>x.Id+"\t"+x.Name));
         byte[] data=Utf8.GetBytes(String.Join("\n",lines));
         if(data.Length>65536) throw new InvalidDataException("Список профилей заполнен.");
-        Write(file,data);
+        var next=String.Join("\n",Items.Where(x=>x.Model!=Restaurant.DefaultModel).Select(x=>x.Id+"\t"+x.Model));
+        if(next!=savedModels) Write(models,Utf8.GetBytes(next));
+        try { Write(file,data); }
+        catch {
+            if(next!=savedModels) Write(models,Utf8.GetBytes(savedModels));
+            throw;
+        }
+        savedModels=next;
     }
     void Write(string file,byte[] data) {
         string tmp=Path.Combine(R.Safe(root),Guid.NewGuid().ToString("N")+".tmp");
@@ -95,16 +166,32 @@ internal sealed class ProfileBook {
             else File.Move(tmp,file);
         } finally { if(File.Exists(tmp)) File.Delete(R.Safe(tmp)); }
     }
-    internal Restaurant Add(string raw) {
-        var item=new Restaurant(Guid.NewGuid().ToString("N"),ValidName(raw,null));
+    internal enum AddChoice { Cancel, Continue, DoNotAsk }
+    internal Restaurant Add(string raw,string model=null,Func<AddChoice> confirm=null) {
+        var item=new Restaurant(Guid.NewGuid().ToString("N"),ValidName(raw,null)){Model=ValidModel(model)};
+        // Keep the existing settings.v2 format readable by older builds.
+        string dismissed=Path.Combine(root,"monitor-warning.v1");
+        bool remember=false;
+        if(confirm!=null && Monitor && Items.Count>=5 && !File.Exists(dismissed)) {
+            var choice=confirm();
+            if(choice==AddChoice.Cancel) return null;
+            remember=choice==AddChoice.DoNotAsk;
+        }
         Items.Add(item);
         try { Save(); } catch { Items.Remove(item); throw; }
+        if(remember) {
+            try { Write(dismissed,new byte[]{1}); }
+            catch(IOException error) { DesktopLog.Fault("monitor warning preference",error); }
+            catch(UnauthorizedAccessException error) { DesktopLog.Fault("monitor warning preference",error); }
+        }
         return item;
     }
-    internal void Rename(Restaurant item,string raw) {
-        string previous=item.Name;
+    internal void Rename(Restaurant item,string raw,string model=null) {
+        string previous=item.Name,oldModel=item.Model;
+        string next=ValidModel(model??oldModel);
         item.Name=ValidName(raw,item);
-        try { Save(); } catch { item.Name=previous; throw; }
+        item.Model=next;
+        try { Save(); } catch { item.Name=previous; item.Model=oldModel; throw; }
     }
     internal void Select(string id,bool folded) {
         var selected=Find(id);
@@ -121,6 +208,15 @@ internal sealed class ProfileBook {
     static extern bool DeviceIoControl(SafeFileHandle file,uint code,IntPtr input,int length,byte[] output,int capacity,out int written,IntPtr overlapped);
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle file,[Out] uint[] info);
+    internal static void DeleteRegularFile(string path) {
+        R.Safe(path);
+        var attr=File.GetAttributes(path);
+        if((attr&FileAttributes.ReadOnly)!=0) {
+            CheckEntry(Path.GetDirectoryName(path),path,false);
+            File.SetAttributes(path,attr&~FileAttributes.ReadOnly);
+        }
+        File.Delete(path);
+    }
     static void CheckEntry(string boundary,string path,bool link) {
         R.Safe(Path.GetDirectoryName(path));
         if(!link) R.Safe(path);
@@ -150,7 +246,7 @@ internal sealed class ProfileBook {
             R.Safe(Extended(target));
         }
     }
-    static string Extended(string path) {
+    internal static string Extended(string path) {
         if(path.StartsWith(@"\\?\",StringComparison.Ordinal)) return path;
         if(path.Length<3 || path[1]!=':' || path[2]!='\\') throw Bad();
         return @"\\?\"+path;
@@ -201,14 +297,7 @@ internal sealed class ProfileBook {
             foreach(string p in paths) {
                 R.Safe(p);
                 if(Directory.Exists(p)) Directory.Delete(p,false);
-                else {
-                    var attr=File.GetAttributes(p);
-                    if((attr&FileAttributes.ReadOnly)!=0) {
-                        CheckEntry(dir,p,false);
-                        File.SetAttributes(p,attr&~FileAttributes.ReadOnly);
-                    }
-                    File.Delete(p);
-                }
+                else DeleteRegularFile(p);
             }
         } catch {
             Items.Insert(index,item); Save();
